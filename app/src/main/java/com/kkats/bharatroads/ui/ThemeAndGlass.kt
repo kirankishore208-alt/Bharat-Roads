@@ -8,6 +8,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.RadioButtonColors
+import androidx.compose.material3.RadioButtonDefaults
+import androidx.compose.material3.SwitchColors
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.Modifier
@@ -26,16 +30,14 @@ enum class SurfaceMode(val label: String) {
 }
 
 enum class DeviceTier(val label: String) {
-    CLEAN_TRANSLUCENT("Clean Translucent (Android 8â€“11 / Low-RAM)"),
+    CLEAN_TRANSLUCENT("Clean Translucent (Android 8-11 / Low-RAM)"),
     HYBRID_GLASS("Hybrid Translucent + Glass (Android 12+)"),
     FULL_GLASS("Full Adaptive Glass (High-RAM Android 12+)")
 }
 
 object DeviceCapability {
     fun detectTier(context: Context): DeviceTier {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-            return DeviceTier.CLEAN_TRANSLUCENT
-        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return DeviceTier.CLEAN_TRANSLUCENT
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         if (am == null || am.isLowRamDevice) return DeviceTier.CLEAN_TRANSLUCENT
         val info = ActivityManager.MemoryInfo()
@@ -72,41 +74,41 @@ data class BharatPalette(
 
 fun bharatPalette(isDark: Boolean, glassActive: Boolean): BharatPalette {
     return if (isDark) {
-        val alphaTop = if (glassActive) 0.72f else 0.84f
-        val alphaBot = if (glassActive) 0.62f else 0.78f
+        val alphaTop = if (glassActive) 0.78f else 0.90f
+        val alphaBot = if (glassActive) 0.70f else 0.86f
         BharatPalette(
             isDark = true,
             bgBase = Color(0xFF070C1A),
-            panelTop = Color(0xFF15203B).copy(alpha = alphaTop),
-            panelBottom = Color(0xFF0C1326).copy(alpha = alphaBot),
-            panelSolid = Color(0xFF0F182F),
-            borderTop = Color(0xFFFFFFFF).copy(alpha = if (glassActive) 0.34f else 0.24f),
-            borderBottom = Color(0xFF7CA7FF).copy(alpha = 0.14f),
+            panelTop = Color(0xFF14203B).copy(alpha = alphaTop),
+            panelBottom = Color(0xFF0B1326).copy(alpha = alphaBot),
+            panelSolid = Color(0xFF0E172D),
+            borderTop = Color(0xFFFFFFFF).copy(alpha = if (glassActive) 0.30f else 0.22f),
+            borderBottom = Color(0xFF60A5FA).copy(alpha = 0.16f),
             textPrimary = Color(0xFFF6F8FF),
-            textSecondary = Color(0xFFD0DCF5),
-            textMuted = Color(0xFF8EA2C9),
-            accentBlue = Color(0xFF3385FF),
+            textSecondary = Color(0xFFD2DEF5),
+            textMuted = Color(0xFF8EA3C9),
+            accentBlue = Color(0xFF2563EB),
             accentGlow = Color(0xFF60A5FA),
             saffron = Color(0xFFFF9933),
             indiaGreen = Color(0xFF34D399),
             chipFill = Color(0xFFFFFFFF).copy(alpha = 0.08f)
         )
     } else {
-        val alphaTop = if (glassActive) 0.84f else 0.92f
-        val alphaBot = if (glassActive) 0.78f else 0.88f
+        val alphaTop = if (glassActive) 0.93f else 0.97f
+        val alphaBot = if (glassActive) 0.89f else 0.95f
         BharatPalette(
             isDark = false,
             bgBase = Color(0xFFEEF3FA),
             panelTop = Color(0xFFFFFFFF).copy(alpha = alphaTop),
-            panelBottom = Color(0xFFF3F7FD).copy(alpha = alphaBot),
+            panelBottom = Color(0xFFF4F8FE).copy(alpha = alphaBot),
             panelSolid = Color(0xFFFFFFFF),
-            borderTop = Color(0xFFFFFFFF).copy(alpha = 0.96f),
-            borderBottom = Color(0xFF1E3A8A).copy(alpha = 0.14f),
-            textPrimary = Color(0xFF0E172A),
+            borderTop = Color(0xFFFFFFFF).copy(alpha = 0.98f),
+            borderBottom = Color(0xFF1E3A8A).copy(alpha = 0.16f),
+            textPrimary = Color(0xFF0F172A),
             textSecondary = Color(0xFF334155),
             textMuted = Color(0xFF64748B),
             accentBlue = Color(0xFF1D64E6),
-            accentGlow = Color(0xFF3B82F6),
+            accentGlow = Color(0xFF2563EB),
             saffron = Color(0xFFEA580C),
             indiaGreen = Color(0xFF059669),
             chipFill = Color(0xFF0F172A).copy(alpha = 0.06f)
@@ -114,11 +116,22 @@ fun bharatPalette(isDark: Boolean, glassActive: Boolean): BharatPalette {
     }
 }
 
-/**
- * Adaptive Translucent / Frosted Panel:
- * Zero heavy live blur behind the moving 60fps map, preserving crisp specular rims
- * so Android 8 through Android 16 all stay silky smooth and cool.
- */
+@Composable
+fun bharatSwitchColors(palette: BharatPalette): SwitchColors = SwitchDefaults.colors(
+    checkedThumbColor = Color.White,
+    checkedTrackColor = palette.accentBlue,
+    checkedBorderColor = palette.accentBlue,
+    uncheckedThumbColor = if (palette.isDark) Color(0xFFCBD5E1) else Color(0xFF64748B),
+    uncheckedTrackColor = palette.chipFill,
+    uncheckedBorderColor = palette.textMuted.copy(alpha = 0.45f)
+)
+
+@Composable
+fun bharatRadioColors(palette: BharatPalette): RadioButtonColors = RadioButtonDefaults.colors(
+    selectedColor = palette.accentBlue,
+    unselectedColor = palette.textMuted
+)
+
 @Composable
 fun AdaptiveGlassSurface(
     palette: BharatPalette,
@@ -134,8 +147,8 @@ fun AdaptiveGlassSurface(
             .shadow(
                 elevation = elevation,
                 shape = shape,
-                ambientColor = if (palette.isDark) Color.Black.copy(alpha = 0.55f) else Color(0xFF1E293B).copy(alpha = 0.18f),
-                spotColor = if (palette.isDark) Color.Black.copy(alpha = 0.65f) else Color(0xFF1E293B).copy(alpha = 0.22f)
+                ambientColor = if (palette.isDark) Color.Black.copy(alpha = 0.55f) else Color(0xFF1E293B).copy(alpha = 0.16f),
+                spotColor = if (palette.isDark) Color.Black.copy(alpha = 0.65f) else Color(0xFF1E293B).copy(alpha = 0.20f)
             )
             .clip(shape)
             .background(bgBrush)
