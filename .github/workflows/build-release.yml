@@ -16,7 +16,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Slice exact bharat-roads-icon.png into Android launcher mipmaps
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -26,14 +26,13 @@ jobs:
           python3 -m pip install --quiet pillow
           python3 - <<'EOF'
           import os
-          from PIL import Image, ImageOps
+          from PIL import Image
 
           src_path = "bharat-roads-icon.png"
           if not os.path.exists(src_path):
               raise FileNotFoundError("bharat-roads-icon.png not found in repository root!")
 
           img = Image.open(src_path).convert("RGBA")
-          # Center-crop to exact 1:1 square if needed
           w, h = img.size
           side = min(w, h)
           left = (w - side) // 2
@@ -54,7 +53,6 @@ jobs:
               resized.save(os.path.join(out_dir, "ic_launcher.png"), "PNG")
               resized.save(os.path.join(out_dir, "ic_launcher_round.png"), "PNG")
 
-          # Android 8+ Adaptive Icon foreground (432x432 with safe zone padding so edges never clip)
           fg_dir = "app/src/main/res/drawable-nodpi"
           os.makedirs(fg_dir, exist_ok=True)
           canvas = Image.new("RGBA", (432, 432), (0, 0, 0, 0))
@@ -94,24 +92,25 @@ jobs:
 
       - name: Rename APK
         run: |
-          cp app/build/outputs/apk/release/app-release.apk Bharat-Roads-v0.1.0-arm64.apk
-          ls -lh Bharat-Roads-v0.1.0-arm64.apk
+          cp app/build/outputs/apk/release/app-release.apk Bharat-Roads-v0.2.0-arm64.apk
+          ls -lh Bharat-Roads-v0.2.0-arm64.apk
 
       - name: Upload Signed APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Bharat-Roads-v0.1.0-arm64
-          path: Bharat-Roads-v0.1.0-arm64.apk
+          name: Bharat-Roads-v0.2.0-arm64
+          path: Bharat-Roads-v0.2.0-arm64.apk
 
-      - name: Publish Release v0.1.0
+      - name: Publish Release v0.2.0
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1.0
-          name: BHARAT ROADS v0.1.0 (Phase 1)
+          tag_name: v0.2.0
+          name: BHARAT ROADS v0.2.0
           body: |
-            First permanently signed release of **BHARAT ROADS** (`arm64-v8a`, Android 8.0+).
-            - Exact Liquid Glass / Auto-Adaptive Translucent UI + 1-tap Day/Night map toggle
-            - Dual Vulkan + OpenGL ES MapLibre 60fps vector engine
-            - Inbuilt 100% offline **Bharat AI** route assistant
-            - Offline Tamil Nadu `.pmtiles` Pack Manager
-          files: Bharat-Roads-v0.1.0-arm64.apk
+            Permanently signed release of **BHARAT ROADS v0.2.0** (`arm64-v8a`, Android 8.0+).
+            - Real road-snapped routing (Valhalla offline engine + smart online fallback)
+            - Satellite Hybrid, Standard Day (3D buildings), Twilight Night, and Highway Focus layers
+            - Live Navigation & Map Download Notifications
+            - 24 Indian Languages + Bilingual map labels
+            - Direct-to-UPI-Apps voluntary support
+          files: Bharat-Roads-v0.2.0-arm64.apk

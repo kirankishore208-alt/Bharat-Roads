@@ -7,22 +7,156 @@ permissions:
   contents: write
 
 jobs:
-  build-tn-pmtiles:
+  build-tn-bundle:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Install osmium-tool
+      - name: Install tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq osmium-tool curl
+          sudo apt-get install -y -qq osmium-tool curl python3-venv sqlite3
 
       - name: Download South India OSM & Extract Tamil Nadu
         run: |
-          mkdir -p data
+          mkdir -p data valhalla_work release_out
           curl -L --fail --retry 3 -o data/southern-zone.osm.pbf https://download.geofabrik.de/asia/india/southern-zone-latest.osm.pbf
           osmium extract -b 76.20,8.00,80.40,13.60 data/southern-zone.osm.pbf -o data/tamil-nadu.osm.pbf
           rm -f data/southern-zone.osm.pbf
           ls -lh data/tamil-nadu.osm.pbf
+
+      - name: Extract Full Tamil Nadu Places, Villages, Dams & POIs SQLite DB
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet osmium
+          .venv/bin/python - <<'EOF'
+          import os, sqlite3, osmium
+
+          db_path = "release_out/tamil-nadu-places.db"
+          if os.path.exists(db_path):
+              os.remove(db_path)
+
+          conn = sqlite3.connect(db_path)
+          cur = conn.cursor()
+          cur.execute("PRAGMA journal_mode = OFF")
+          cur.execute("PRAGMA synchronous = OFF")
+          cur.execute("""
+              CREATE TABLE places (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  name TEXT NOT NULL,
+                  aliases TEXT NOT NULL,
+                  district TEXT NOT NULL,
+                  state TEXT NOT NULL,
+                  category TEXT NOT NULL,
+                  lat REAL NOT NULL,
+                  lng REAL NOT NULL,
+                  local_name TEXT NOT NULL
+              )
+          """)
+          cur.execute("CREATE VIRTUAL TABLE places_fts USING fts4(place_id, name, aliases, district, state)")
+          cur.execute("CREATE INDEX idx_places_cat_lat_lng ON places(category, lat, lng)")
+
+          PLACE_CATS = {"city": "City", "town": "Town", "village": "Village", "hamlet": "Village", "suburb": "Area", "neighbourhood": "Area"}
+          AMENITY_CATS = {
+              "fuel": "Petrol Bunk",
+              "hospital": "Hospital",
+              "clinic": "Hospital",
+              "pharmacy": "Pharmacy",
+              "restaurant": "Restaurant",
+              "cafe": "Restaurant",
+              "fast_food": "Restaurant",
+              "place_of_worship": "Temple",
+              "college": "College",
+              "university": "University",
+              "school": "School",
+              "bus_station": "Bus Stand",
+              "bank": "Bank",
+              "atm": "ATM",
+              "police": "Police"
+          }
+          TOURISM_CATS = {"hotel": "Hotel", "attraction": "Landmark", "viewpoint": "Viewpoint", "museum": "Landmark"}
+
+          class TNExtractor(osmium.SimpleHandler):
+              def __init__(self):
+                  super().__init__()
+                  self.batch = []
+                  self.count = 0
+
+              def classify(self, tags):
+                  if "place" in tags and tags["place"] in PLACE_CATS:
+                      return PLACE_CATS[tags["place"]]
+                  if tags.get("waterway") == "dam" or tags.get("water") == "reservoir":
+                      return "Dam"
+                  if "amenity" in tags and tags["amenity"] in AMENITY_CATS:
+                      return AMENITY_CATS[tags["amenity"]]
+                  if "tourism" in tags and tags["tourism"] in TOURISM_CATS:
+                      return TOURISM_CATS[tags["tourism"]]
+                  if tags.get("railway") == "station":
+                      return "Railway Station"
+                  if tags.get("historic") in ("fort", "monument", "temple"):
+                      return "Landmark"
+                  return None
+
+              def record(self, tags, lat, lng):
+                  cat = self.classify(tags)
+                  if not cat:
+                      return
+                  name_en = tags.get("name:en") or tags.get("name") or ""
+                  name_en = name_en.strip()
+                  if len(name_en) < 2:
+                      return
+                  local = (tags.get("name:ta") or tags.get("name:hi") or tags.get("name") or "").strip()
+                  if local == name_en:
+                      local = ""
+                  aliases_list = [tags.get(k, "").strip() for k in ("alt_name", "old_name", "short_name", "name", "name:ta") if tags.get(k)]
+                  aliases = ", ".join(dict.fromkeys([a for a in aliases_list if a]))
+                  district = (tags.get("addr:district") or tags.get("addr:city") or tags.get("is_in:district") or "Tamil Nadu").strip()
+                  self.batch.append((name_en, aliases, district, "Tamil Nadu", cat, round(lat, 6), round(lng, 6), local))
+                  if len(self.batch) >= 2000:
+                      self.flush()
+
+              def flush(self):
+                  if not self.batch:
+                      return
+                  for row in self.batch:
+                      cur.execute(
+                          "INSERT INTO places(name, aliases, district, state, category, lat, lng, local_name) VALUES (?,?,?,?,?,?,?,?)",
+                          row
+                      )
+                      rid = cur.lastrowid
+                      cur.execute(
+                          "INSERT INTO places_fts(place_id, name, aliases, district, state) VALUES (?,?,?,?,?)",
+                          (rid, row[0], row[1], row[2], row[3])
+                      )
+                  self.count += len(self.batch)
+                  self.batch.clear()
+
+              def node(self, n):
+                  if not n.location.valid() or not n.tags:
+                      return
+                  self.record(n.tags, n.location.lat, n.location.lon)
+
+              def way(self, w):
+                  if not w.tags or len(w.nodes) == 0:
+                      return
+                  if not self.classify(w.tags):
+                      return
+                  lats, lngs = [], []
+                  for nd in w.nodes:
+                      if nd.location.valid():
+                          lats.append(nd.location.lat)
+                          lngs.append(nd.location.lon)
+                  if lats:
+                      self.record(w.tags, sum(lats) / len(lats), sum(lngs) / len(lngs))
+
+          ex = TNExtractor()
+          ex.apply_file("data/tamil-nadu.osm.pbf", locations=True)
+          ex.flush()
+          conn.commit()
+          conn.close()
+          print(f"Extracted {ex.count} Tamil Nadu offline places & POIs.")
+          EOF
+          rm -rf .venv
+          ls -lh release_out/tamil-nadu-places.db
 
       - name: Compile Tamil Nadu Vector PMTiles via Planetiler
         run: |
@@ -34,12 +168,34 @@ jobs:
             --output=/data/tamil-nadu.pmtiles \
             --download \
             --force
-          ls -lh data/tamil-nadu.pmtiles
+          mv data/tamil-nadu.pmtiles release_out/tamil-nadu.pmtiles
+          rm -rf data/sources
+          ls -lh release_out/tamil-nadu.pmtiles
 
-      - name: Publish Tamil Nadu Pack to GitHub Releases
+      - name: Compile Tamil Nadu Valhalla Offline Routing Tiles
+        continue-on-error: true
+        run: |
+          cp data/tamil-nadu.osm.pbf valhalla_work/tamil-nadu.osm.pbf
+          docker run --rm \
+            -v "$PWD/valhalla_work:/custom_files" \
+            -e server_threads=2 \
+            -e serve_tiles=False \
+            -e build_tar=True \
+            -e force_rebuild=True \
+            -e build_admins=False \
+            -e build_time_zones=False \
+            -e build_elevation=False \
+            -e build_transit=False \
+            ghcr.io/nilsnolde/docker-valhalla/valhalla:latest
+          if [ -f valhalla_work/valhalla_tiles.tar ]; then
+            mv valhalla_work/valhalla_tiles.tar release_out/tamil-nadu-valhalla.tar
+            ls -lh release_out/tamil-nadu-valhalla.tar
+          fi
+
+      - name: Publish 3-in-1 Tamil Nadu Offline Bundle (packs-tn-v2)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: packs-tn-v1
-          name: Offline Map Pack â€” Tamil Nadu (v1)
-          body: "Automated 100% offline OpenStreetMap vector `.pmtiles` pack for Tamil Nadu (BHARAT ROADS)."
-          files: data/tamil-nadu.pmtiles
+          tag_name: packs-tn-v2
+          name: Offline Map Bundle - Tamil Nadu (v2)
+          body: "3-in-1 100% offline Tamil Nadu bundle for BHARAT ROADS: Vector PMTiles + Full OSM Places/POIs DB + Valhalla Offline Routing Graph."
+          files: release_out/*

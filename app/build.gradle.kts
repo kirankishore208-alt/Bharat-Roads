@@ -12,7 +12,7 @@ android {
         applicationId = "com.kkats.bharatroads"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
+        versionCode = 3
         versionName = "0.2.0"
 
         ndk {
@@ -62,6 +62,9 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += "/META-INF/DEPENDENCIES"
+            excludes += "/META-INF/LICENSE*"
+            excludes += "/META-INF/NOTICE*"
         }
     }
 }
@@ -78,6 +81,9 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
-    // MapLibre Native Android (Dual Vulkan + OpenGL ES for Android 8+ 60fps)
+    // MapLibre Native Android (OpenGL ES - stable 60fps across Android 8+)
     implementation("org.maplibre.gl:android-sdk-opengl:13.7.1")
+
+    // Valhalla Native C++ Offline Routing Engine (arm64-v8a, Android 7+)
+    implementation("io.github.rallista:valhalla-mobile:0.6.6")
 }
