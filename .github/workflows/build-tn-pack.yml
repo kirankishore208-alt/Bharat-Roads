@@ -1,0 +1,45 @@
+name: Build Tamil Nadu Offline Map Pack
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-tn-pmtiles:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Install osmium-tool
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq osmium-tool curl
+
+      - name: Download South India OSM & Extract Tamil Nadu
+        run: |
+          mkdir -p data
+          curl -L --fail --retry 3 -o data/southern-zone.osm.pbf https://download.geofabrik.de/asia/india/southern-zone-latest.osm.pbf
+          osmium extract -b 76.20,8.00,80.40,13.60 data/southern-zone.osm.pbf -o data/tamil-nadu.osm.pbf
+          rm -f data/southern-zone.osm.pbf
+          ls -lh data/tamil-nadu.osm.pbf
+
+      - name: Compile Tamil Nadu Vector PMTiles via Planetiler
+        run: |
+          docker run --rm \
+            -e JAVA_TOOL_OPTIONS="-Xmx5g" \
+            -v "$PWD/data:/data" \
+            ghcr.io/onthegomap/planetiler:latest \
+            --osm-path=/data/tamil-nadu.osm.pbf \
+            --output=/data/tamil-nadu.pmtiles \
+            --download \
+            --force
+          ls -lh data/tamil-nadu.pmtiles
+
+      - name: Publish Tamil Nadu Pack to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: packs-tn-v1
+          name: Offline Map Pack â€” Tamil Nadu (v1)
+          body: "Automated 100% offline OpenStreetMap vector `.pmtiles` pack for Tamil Nadu (BHARAT ROADS)."
+          files: data/tamil-nadu.pmtiles

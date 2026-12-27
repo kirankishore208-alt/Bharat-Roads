@@ -1,0 +1,8 @@
+*.jks
+*.keystore
+local.properties
+.gradle/
+.idea/
+build/
+app/build/
+setup.ps1
