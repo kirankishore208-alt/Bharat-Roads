@@ -6,7 +6,7 @@ plugins {
 
 android {
     namespace = "com.kkats.bharatroads"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.kkats.bharatroads"

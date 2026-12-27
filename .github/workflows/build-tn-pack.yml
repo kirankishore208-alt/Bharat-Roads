@@ -168,8 +168,8 @@ jobs:
             --output=/data/tamil-nadu.pmtiles \
             --download \
             --force
-          mv data/tamil-nadu.pmtiles release_out/tamil-nadu.pmtiles
-          rm -rf data/sources
+          sudo mv data/tamil-nadu.pmtiles release_out/tamil-nadu.pmtiles && sudo chmod -R a+rX release_out
+          sudo rm -rf data/sources
           ls -lh release_out/tamil-nadu.pmtiles
 
       - name: Compile Tamil Nadu Valhalla Offline Routing Tiles
@@ -188,7 +188,7 @@ jobs:
             -e build_transit=False \
             ghcr.io/nilsnolde/docker-valhalla/valhalla:latest
           if [ -f valhalla_work/valhalla_tiles.tar ]; then
-            mv valhalla_work/valhalla_tiles.tar release_out/tamil-nadu-valhalla.tar
+            sudo mv valhalla_work/valhalla_tiles.tar release_out/tamil-nadu-valhalla.tar && sudo chmod -R a+rX release_out
             ls -lh release_out/tamil-nadu-valhalla.tar
           fi
 
