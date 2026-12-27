@@ -16,7 +16,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq osmium-tool curl python3-venv sqlite3
 
-      - name: Download South India OSM & Extract Tamil Nadu
+      - name: Download South India OSM and Extract Tamil Nadu
         run: |
           mkdir -p data valhalla_work release_out
           curl -L --fail --retry 3 -o data/southern-zone.osm.pbf https://download.geofabrik.de/asia/india/southern-zone-latest.osm.pbf
@@ -24,7 +24,7 @@ jobs:
           rm -f data/southern-zone.osm.pbf
           ls -lh data/tamil-nadu.osm.pbf
 
-      - name: Extract Full Tamil Nadu Places, Villages, Dams & POIs SQLite DB
+      - name: Extract Tamil Nadu Places and POIs SQLite DB
         run: |
           python3 -m venv .venv
           .venv/bin/pip install --quiet osmium
@@ -57,21 +57,11 @@ jobs:
 
           PLACE_CATS = {"city": "City", "town": "Town", "village": "Village", "hamlet": "Village", "suburb": "Area", "neighbourhood": "Area"}
           AMENITY_CATS = {
-              "fuel": "Petrol Bunk",
-              "hospital": "Hospital",
-              "clinic": "Hospital",
-              "pharmacy": "Pharmacy",
-              "restaurant": "Restaurant",
-              "cafe": "Restaurant",
-              "fast_food": "Restaurant",
-              "place_of_worship": "Temple",
-              "college": "College",
-              "university": "University",
-              "school": "School",
-              "bus_station": "Bus Stand",
-              "bank": "Bank",
-              "atm": "ATM",
-              "police": "Police"
+              "fuel": "Petrol Bunk", "hospital": "Hospital", "clinic": "Hospital",
+              "pharmacy": "Pharmacy", "restaurant": "Restaurant", "cafe": "Restaurant",
+              "fast_food": "Restaurant", "place_of_worship": "Temple", "college": "College",
+              "university": "University", "school": "School", "bus_station": "Bus Stand",
+              "bank": "Bank", "atm": "ATM", "police": "Police"
           }
           TOURISM_CATS = {"hotel": "Hotel", "attraction": "Landmark", "viewpoint": "Viewpoint", "museum": "Landmark"}
 
@@ -100,8 +90,7 @@ jobs:
                   cat = self.classify(tags)
                   if not cat:
                       return
-                  name_en = tags.get("name:en") or tags.get("name") or ""
-                  name_en = name_en.strip()
+                  name_en = (tags.get("name:en") or tags.get("name") or "").strip()
                   if len(name_en) < 2:
                       return
                   local = (tags.get("name:ta") or tags.get("name:hi") or tags.get("name") or "").strip()
@@ -131,20 +120,14 @@ jobs:
                   self.batch.clear()
 
               def node(self, n):
-                  if not n.location.valid() or not n.tags:
-                      return
-                  self.record(n.tags, n.location.lat, n.location.lon)
+                  if n.location.valid() and n.tags:
+                      self.record(n.tags, n.location.lat, n.location.lon)
 
               def way(self, w):
-                  if not w.tags or len(w.nodes) == 0:
+                  if not w.tags or len(w.nodes) == 0 or not self.classify(w.tags):
                       return
-                  if not self.classify(w.tags):
-                      return
-                  lats, lngs = [], []
-                  for nd in w.nodes:
-                      if nd.location.valid():
-                          lats.append(nd.location.lat)
-                          lngs.append(nd.location.lon)
+                  lats = [nd.location.lat for nd in w.nodes if nd.location.valid()]
+                  lngs = [nd.location.lon for nd in w.nodes if nd.location.valid()]
                   if lats:
                       self.record(w.tags, sum(lats) / len(lats), sum(lngs) / len(lngs))
 
@@ -153,7 +136,7 @@ jobs:
           ex.flush()
           conn.commit()
           conn.close()
-          print(f"Extracted {ex.count} Tamil Nadu offline places & POIs.")
+          print(f"Extracted {ex.count} Tamil Nadu offline places.")
           EOF
           rm -rf .venv
           ls -lh release_out/tamil-nadu-places.db
@@ -168,8 +151,9 @@ jobs:
             --output=/data/tamil-nadu.pmtiles \
             --download \
             --force
-          sudo mv data/tamil-nadu.pmtiles release_out/tamil-nadu.pmtiles && sudo chmod -R a+rX release_out
-          sudo rm -rf data/sources
+          sudo chown -R "$(id -u):$(id -g)" data release_out || true
+          mv data/tamil-nadu.pmtiles release_out/tamil-nadu.pmtiles
+          sudo rm -rf data/sources || true
           ls -lh release_out/tamil-nadu.pmtiles
 
       - name: Compile Tamil Nadu Valhalla Offline Routing Tiles
@@ -187,15 +171,17 @@ jobs:
             -e build_elevation=False \
             -e build_transit=False \
             ghcr.io/nilsnolde/docker-valhalla/valhalla:latest
+          sudo chown -R "$(id -u):$(id -g)" valhalla_work release_out || true
           if [ -f valhalla_work/valhalla_tiles.tar ]; then
-            sudo mv valhalla_work/valhalla_tiles.tar release_out/tamil-nadu-valhalla.tar && sudo chmod -R a+rX release_out
+            mv valhalla_work/valhalla_tiles.tar release_out/tamil-nadu-valhalla.tar
             ls -lh release_out/tamil-nadu-valhalla.tar
           fi
+          sudo rm -rf valhalla_work || true
 
       - name: Publish 3-in-1 Tamil Nadu Offline Bundle (packs-tn-v2)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: packs-tn-v2
           name: Offline Map Bundle - Tamil Nadu (v2)
-          body: "3-in-1 100% offline Tamil Nadu bundle for BHARAT ROADS: Vector PMTiles + Full OSM Places/POIs DB + Valhalla Offline Routing Graph."
+          body: "3-in-1 100% offline Tamil Nadu bundle for BHARAT ROADS: Vector PMTiles + Full OSM Places DB + Valhalla Offline Routing Graph."
           files: release_out/*
