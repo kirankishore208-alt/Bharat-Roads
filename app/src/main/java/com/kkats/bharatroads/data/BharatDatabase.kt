@@ -20,19 +20,19 @@ data class IndianPlace(
 }
 
 data class SavedSpot(
-    val slot: String, // "HOME", "WORK", or custom bookmark key
+    val slot: String,
     val label: String,
     val subtitle: String,
     val lat: Double,
     val lng: Double
 )
 
-class BharatDatabase(context: Context) : SQLiteOpenHelper(context, "bharat_roads.db", null, 1) {
+class BharatDatabase(context: Context) : SQLiteOpenHelper(context, "bharat_roads.db", null, 2) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """
-            CREATE TABLE places (
+            CREATE TABLE IF NOT EXISTS places (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
                 aliases TEXT NOT NULL,
@@ -44,17 +44,18 @@ class BharatDatabase(context: Context) : SQLiteOpenHelper(context, "bharat_roads
             )
             """.trimIndent()
         )
-        db.execSQL(
-            """
-            CREATE VIRTUAL TABLE places_fts USING fts5(
-                name, aliases, district, state,
-                content='places', content_rowid='id'
+        runCatching {
+            db.execSQL(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS places_fts USING fts4(
+                    place_id, name, aliases, district, state
+                )
+                """.trimIndent()
             )
-            """.trimIndent()
-        )
+        }
         db.execSQL(
             """
-            CREATE TABLE saved_spots (
+            CREATE TABLE IF NOT EXISTS saved_spots (
                 slot TEXT PRIMARY KEY,
                 label TEXT NOT NULL,
                 subtitle TEXT NOT NULL,
@@ -66,11 +67,15 @@ class BharatDatabase(context: Context) : SQLiteOpenHelper(context, "bharat_roads
         seedDefaultIndianPlaces(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        runCatching { db.execSQL("DROP TABLE IF EXISTS places_fts") }
+        db.execSQL("DROP TABLE IF EXISTS places")
+        db.execSQL("DROP TABLE IF EXISTS saved_spots")
+        onCreate(db)
+    }
 
     private fun seedDefaultIndianPlaces(db: SQLiteDatabase) {
         val seeds = listOf(
-            // Perambalur & Local Tamil Nadu (Home test zone)
             IndianPlace(0, "Kurumbalur", "kurumbalur, gac kurumbalur", "Perambalur", "Tamil Nadu", "Town", 11.2465, 78.8072),
             IndianPlace(0, "Perambalur", "perambalur, pblr", "Perambalur", "Tamil Nadu", "District HQ", 11.2342, 78.8807),
             IndianPlace(0, "Ladapuram", "ladapuram", "Perambalur", "Tamil Nadu", "Village", 11.2580, 78.7654),
@@ -80,8 +85,6 @@ class BharatDatabase(context: Context) : SQLiteOpenHelper(context, "bharat_roads
             IndianPlace(0, "Veppanthattai", "veppanthattai", "Perambalur", "Tamil Nadu", "Town", 11.3375, 78.8130),
             IndianPlace(0, "Padalur", "padalur, nh38", "Perambalur", "Tamil Nadu", "Town", 11.1008, 78.8286),
             IndianPlace(0, "Kolli Hills", "kolli malai, kolli hills, semmedu", "Namakkal", "Tamil Nadu", "Hill Station", 11.2485, 78.3387),
-
-            // Major Tamil Nadu Cities & Hubs
             IndianPlace(0, "Salem", "salem, selam", "Salem", "Tamil Nadu", "City", 11.6643, 78.1460),
             IndianPlace(0, "Erode", "erode, erod", "Erode", "Tamil Nadu", "City", 11.3410, 77.7172),
             IndianPlace(0, "Tiruchirappalli", "trichy, tiruchy, tiruchirappalli", "Tiruchirappalli", "Tamil Nadu", "City", 10.7905, 78.7047),
@@ -113,8 +116,6 @@ class BharatDatabase(context: Context) : SQLiteOpenHelper(context, "bharat_roads
             IndianPlace(0, "Cuddalore", "cuddalore", "Cuddalore", "Tamil Nadu", "City", 11.7480, 79.7714),
             IndianPlace(0, "Kanchipuram", "kanchipuram, kanchi", "Kanchipuram", "Tamil Nadu", "City", 12.8342, 79.7036),
             IndianPlace(0, "Rameswaram", "rameswaram, rameshwaram", "Ramanathapuram", "Tamil Nadu", "Town", 9.2876, 79.3129),
-
-            // Major All-India Cities
             IndianPlace(0, "Bengaluru", "bengaluru, bangalore, blr", "Bengaluru", "Karnataka", "Metro", 12.9716, 77.5946),
             IndianPlace(0, "Mysuru", "mysuru, mysore", "Mysuru", "Karnataka", "City", 12.2958, 76.6394),
             IndianPlace(0, "Mangaluru", "mangaluru, mangalore", "Dakshina Kannada", "Karnataka", "City", 12.9141, 74.8560),
@@ -159,10 +160,12 @@ class BharatDatabase(context: Context) : SQLiteOpenHelper(context, "bharat_roads
                     put("lng", p.lng)
                 }
                 val rowId = db.insert("places", null, cv)
-                db.execSQL(
-                    "INSERT INTO places_fts(rowid, name, aliases, district, state) VALUES (?, ?, ?, ?, ?)",
-                    arrayOf(rowId, p.name, p.aliases, p.district, p.state)
-                )
+                runCatching {
+                    db.execSQL(
+                        "INSERT INTO places_fts(place_id, name, aliases, district, state) VALUES (?, ?, ?, ?, ?)",
+                        arrayOf(rowId, p.name, p.aliases, p.district, p.state)
+                    )
+                }
             }
             db.setTransactionSuccessful()
         } finally {
@@ -183,7 +186,7 @@ class BharatDatabase(context: Context) : SQLiteOpenHelper(context, "bharat_roads
                 """
                 SELECT p.id, p.name, p.aliases, p.district, p.state, p.category, p.lat, p.lng
                 FROM places p
-                JOIN places_fts f ON p.id = f.rowid
+                JOIN places_fts f ON p.id = f.place_id
                 WHERE places_fts MATCH ?
                 LIMIT ?
                 """.trimIndent(),
@@ -205,7 +208,7 @@ class BharatDatabase(context: Context) : SQLiteOpenHelper(context, "bharat_roads
                 }
             }
         } catch (_: Exception) {
-            // Fallback LIKE query if FTS syntax encounters edge characters
+            // Falls through to LIKE query below
         }
 
         if (results.isEmpty()) {
