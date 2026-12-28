@@ -14,6 +14,7 @@ import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings as AndroidSettings
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
 import androidx.activity.ComponentActivity
@@ -92,6 +93,7 @@ import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.geometry.LatLngBounds
 import org.maplibre.android.maps.MapLibreMap
+import org.maplibre.android.maps.MapLibreMapOptions
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
 import org.maplibre.android.style.layers.CircleLayer
@@ -114,9 +116,33 @@ private const val LYR_PINS = "bharat-pins-layer"
 private const val SRC_DROPPED = "bharat-dropped-src"
 private const val LYR_DROPPED = "bharat-dropped-layer"
 
+// Initial camera framing over Tamil Nadu only (never used as fake GPS or saved Home/Work)
+private const val DEFAULT_CAM_LAT = 11.2465
+private const val DEFAULT_CAM_LNG = 78.8072
+
 enum class BottomTab { MAP, AI, SETTINGS }
 
 data class DroppedPin(val label: String, val lat: Double, val lng: Double)
+
+private fun isSystemLocationEnabled(context: Context): Boolean {
+    val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return false
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        lm.isLocationEnabled
+    } else {
+        runCatching {
+            lm.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
+                lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+        }.getOrDefault(false)
+    }
+}
+
+private fun openLocationSettings(context: Context) {
+    runCatching {
+        context.startActivity(
+            Intent(AndroidSettings.ACTION_LOCATION_SOURCE_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    }
+}
 
 class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
@@ -155,9 +181,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     }
                 },
                 onOpenVoiceInstaller = {
-                    runCatching {
-                        startActivity(Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA))
-                    }
+                    runCatching { startActivity(Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA)) }
                 }
             )
         }
@@ -186,6 +210,7 @@ fun BharatRoadsApp(
     onOpenVoiceInstaller: () -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val keyboard = LocalSoftwareKeyboardController.current
     val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
@@ -198,8 +223,11 @@ fun BharatRoadsApp(
     var isDark by remember { mutableStateOf(prefs.getBoolean("is_dark", false)) }
     var mapMode by remember {
         mutableStateOf(
-            runCatching { BharatMapMode.valueOf(prefs.getString("map_mode", if (isDark) BharatMapMode.TWILIGHT_NIGHT.name else BharatMapMode.STANDARD_DAY.name)!!) }
-                .getOrDefault(if (isDark) BharatMapMode.TWILIGHT_NIGHT else BharatMapMode.STANDARD_DAY)
+            runCatching {
+                BharatMapMode.valueOf(
+                    prefs.getString("map_mode", if (isDark) BharatMapMode.TWILIGHT_NIGHT.name else BharatMapMode.STANDARD_DAY.name)!!
+                )
+            }.getOrDefault(if (isDark) BharatMapMode.TWILIGHT_NIGHT else BharatMapMode.STANDARD_DAY)
         )
     }
     var surfaceMode by remember {
@@ -216,6 +244,7 @@ fun BharatRoadsApp(
     }
     var avoidTolls by remember { mutableStateOf(prefs.getBoolean("avoid_tolls", false)) }
     var voiceEnabled by remember { mutableStateOf(prefs.getBoolean("voice_enabled", true)) }
+    var gpsOffReminder by remember { mutableStateOf(prefs.getBoolean("gps_off_reminder", true)) }
     var bilingualEnabled by remember { mutableStateOf(prefs.getBoolean("bilingual_labels", true)) }
     var selectedLang by remember { mutableStateOf(BharatLanguages.findByCode(prefs.getString("lang_code", "ta"))) }
 
@@ -223,9 +252,7 @@ fun BharatRoadsApp(
         prefs.edit().putBoolean("is_dark", isDark).apply()
         onSyncSystemBars(isDark)
     }
-    LaunchedEffect(mapMode) {
-        prefs.edit().putString("map_mode", mapMode.name).apply()
-    }
+    LaunchedEffect(mapMode) { prefs.edit().putString("map_mode", mapMode.name).apply() }
     LaunchedEffect(selectedLang) {
         prefs.edit().putString("lang_code", selectedLang.code).apply()
         onLanguageChanged(selectedLang)
@@ -244,11 +271,17 @@ fun BharatRoadsApp(
     var isCalculatingRoute by remember { mutableStateOf(false) }
     var isNavigating by remember { mutableStateOf(false) }
     var droppedPin by remember { mutableStateOf<DroppedPin?>(null) }
+    var statusBanner by remember { mutableStateOf<String?>(null) }
+    var savedSpots by remember { mutableStateOf(db.getAllSavedSpots()) }
+
+    // Dialog State
     var showLayersDialog by remember { mutableStateOf(false) }
     var showSavedDialog by remember { mutableStateOf(false) }
     var showLanguageDialog by remember { mutableStateOf(false) }
-    var savedSpots by remember { mutableStateOf(db.getAllSavedSpots()) }
-    var statusBanner by remember { mutableStateOf<String?>(null) }
+    var showGpsOnDialog by remember { mutableStateOf(false) }
+    var showGpsOffReminderDialog by remember { mutableStateOf(false) }
+    var showRouteDiagDialog by remember { mutableStateOf(false) }
+    var editingSpotSlot by remember { mutableStateOf<Pair<String, String>?>(null) } // (slot, title)
 
     // Offline Pack State
     var offlinePackPath by remember { mutableStateOf(packManager.activeOfflinePmTilesPath()) }
@@ -257,9 +290,12 @@ fun BharatRoadsApp(
     var downloadingPackId by remember { mutableStateOf<String?>(null) }
     var downloadProgress by remember { mutableIntStateOf(0) }
 
-    // Live GPS State
+    // Live GPS State (Strict real location - zero fake fallback coordinates)
+    var isGpsEnabled by remember { mutableStateOf(isSystemLocationEnabled(context)) }
     var userLat by remember { mutableStateOf<Double?>(null) }
     var userLng by remember { mutableStateOf<Double?>(null) }
+    var userAccuracyM by remember { mutableStateOf<Float?>(null) }
+    var lastGpsFixMs by remember { mutableLongStateOf(0L) }
     var speedKmh by remember { mutableIntStateOf(0) }
     var hasLocationPerm by remember {
         mutableStateOf(
@@ -283,27 +319,54 @@ fun BharatRoadsApp(
             AiMessage(
                 id = 1L,
                 isUser = false,
-                text = "Bharat AI is ready offline. Ask any route in India, e.g. \"Salem to Erode\" or \"Kurumbalur to Visuvakudi Dam\"."
+                text = "Bharat AI is ready. Ask any route, e.g. \"Salem to Erode\" or \"Kurumbalur to Visuvakudi Dam\"."
             )
         )
     }
 
-    // Listen for "Stop" action clicked directly inside Android Navigation Notification
+    // Refresh GPS state on resume (returning from Android Location Settings)
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                isGpsEnabled = isSystemLocationEnabled(context)
+                hasLocationPerm = ContextCompat.checkSelfPermission(
+                    context, Manifest.permission.ACCESS_FINE_LOCATION
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // System broadcast listeners (Stop Navigation + GPS Providers Changed)
     DisposableEffect(Unit) {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
-                if (intent?.action == BharatChannels.ACTION_STOP_NAV) {
-                    isNavigating = false
-                    statusBanner = "Navigation stopped"
+                when (intent?.action) {
+                    BharatChannels.ACTION_STOP_NAV -> {
+                        isNavigating = false
+                        statusBanner = "Navigation stopped"
+                        if (gpsOffReminder && isSystemLocationEnabled(context)) {
+                            showGpsOffReminderDialog = true
+                        }
+                    }
+                    LocationManager.PROVIDERS_CHANGED_ACTION -> {
+                        val enabledNow = isSystemLocationEnabled(context)
+                        isGpsEnabled = enabledNow
+                        if (!enabledNow) {
+                            userLat = null
+                            userLng = null
+                            userAccuracyM = null
+                        }
+                    }
                 }
             }
         }
-        ContextCompat.registerReceiver(
-            context,
-            receiver,
-            IntentFilter(BharatChannels.ACTION_STOP_NAV),
-            ContextCompat.RECEIVER_NOT_EXPORTED
-        )
+        val filter = IntentFilter().apply {
+            addAction(BharatChannels.ACTION_STOP_NAV)
+            addAction(LocationManager.PROVIDERS_CHANGED_ACTION)
+        }
+        ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         onDispose { runCatching { context.unregisterReceiver(receiver) } }
     }
 
@@ -313,6 +376,8 @@ fun BharatRoadsApp(
     ) { perms ->
         hasLocationPerm = perms[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
             perms[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        isGpsEnabled = isSystemLocationEnabled(context)
+        if (hasLocationPerm && !isGpsEnabled) showGpsOnDialog = true
     }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
@@ -323,6 +388,27 @@ fun BharatRoadsApp(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotifPerm) {
             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+    }
+
+    fun requireLiveOrigin(): Pair<Double, Double>? {
+        isGpsEnabled = isSystemLocationEnabled(context)
+        if (!hasLocationPerm) {
+            locPermLauncher.launch(
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+            )
+            return null
+        }
+        if (!isGpsEnabled) {
+            showGpsOnDialog = true
+            return null
+        }
+        val lat = userLat
+        val lng = userLng
+        if (lat == null || lng == null) {
+            statusBanner = "Acquiring GPS fix... Move near open sky and tap again."
+            return null
+        }
+        return lat to lng
     }
 
     fun focusRouteOnMap(route: RoutePlan) {
@@ -353,12 +439,24 @@ fun BharatRoadsApp(
             )
             activeRoute = route
             isCalculatingRoute = false
+            if (!route.isRoadSnapped) {
+                statusBanner = "Estimate only (tap badge for reason)"
+            }
             if (autoFocus) focusRouteOnMap(route)
             if (isNavigating) {
                 BharatNavigationService.update(
                     context, route.destName, route.formattedDuration(), route.formattedDistance(), route.firstInstruction()
                 )
             }
+        }
+    }
+
+    fun stopActiveNavigation() {
+        isNavigating = false
+        BharatNavigationService.stop(context)
+        statusBanner = "Navigation stopped"
+        if (gpsOffReminder && isSystemLocationEnabled(context)) {
+            showGpsOffReminderDialog = true
         }
     }
 
@@ -401,53 +499,68 @@ fun BharatRoadsApp(
         }
     }
 
-    // Live GPS Listener + Navigation Notification Sync
-    DisposableEffect(hasLocationPerm) {
-        if (!hasLocationPerm) return@DisposableEffect onDispose {}
+    // High-Accuracy Native GPS Listener (prefers GPS over fuzzy cell towers)
+    DisposableEffect(hasLocationPerm, isGpsEnabled) {
+        if (!hasLocationPerm || !isGpsEnabled) return@DisposableEffect onDispose {}
         val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        val listener = object : LocationListener {
-            override fun onLocationChanged(location: Location) {
-                userLat = location.latitude
-                userLng = location.longitude
-                speedKmh = if (location.hasSpeed()) (location.speed * 3.6f).roundToInt() else 0
-                if (isNavigating) {
-                    mapLibreRef?.animateCamera(
-                        CameraUpdateFactory.newCameraPosition(
-                            CameraPosition.Builder()
-                                .target(LatLng(location.latitude, location.longitude))
-                                .zoom(15.5)
-                                .bearing(if (location.hasBearing()) location.bearing.toDouble() else 0.0)
-                                .tilt(45.0)
-                                .build()
-                        ),
-                        500
-                    )
-                    activeRoute?.let { r ->
-                        val remKm = aiRouter.haversineKm(location.latitude, location.longitude, r.destLat, r.destLng) * 1.18
-                        val remMin = ((remKm / r.vehicle.avgRegionalKmh) * 60.0).roundToInt().coerceAtLeast(1)
-                        val remDistStr = if (remKm >= 100.0) "${remKm.roundToInt()} km" else String.format("%.1f km", remKm)
-                        val remEtaStr = if (remMin >= 60) "${remMin / 60} h ${remMin % 60} min" else "$remMin min"
-                        BharatNavigationService.update(context, r.destName, remEtaStr, remDistStr, r.firstInstruction())
-                    }
+
+        fun applyFixIfBetter(loc: Location) {
+            val now = System.currentTimeMillis()
+            val isGps = loc.provider == LocationManager.GPS_PROVIDER
+            val currentAcc = userAccuracyM ?: Float.MAX_VALUE
+            val gpsFresh = (now - lastGpsFixMs) < 20_000L
+
+            // Ignore fuzzy network tower jumps when a fresh GPS fix is already locked
+            if (!isGps && gpsFresh && currentAcc <= 50f) return
+            if (!isGps && loc.hasAccuracy() && loc.accuracy > 180f && userLat != null) return
+
+            userLat = loc.latitude
+            userLng = loc.longitude
+            userAccuracyM = if (loc.hasAccuracy()) loc.accuracy else null
+            if (isGps) lastGpsFixMs = now
+            speedKmh = if (loc.hasSpeed()) (loc.speed * 3.6f).roundToInt() else 0
+
+            if (isNavigating) {
+                mapLibreRef?.animateCamera(
+                    CameraUpdateFactory.newCameraPosition(
+                        CameraPosition.Builder()
+                            .target(LatLng(loc.latitude, loc.longitude))
+                            .zoom(15.6)
+                            .bearing(if (loc.hasBearing()) loc.bearing.toDouble() else 0.0)
+                            .tilt(45.0)
+                            .build()
+                    ),
+                    500
+                )
+                activeRoute?.let { r ->
+                    val remKm = aiRouter.haversineKm(loc.latitude, loc.longitude, r.destLat, r.destLng) * 1.18
+                    val remMin = ((remKm / r.vehicle.avgRegionalKmh) * 60.0).roundToInt().coerceAtLeast(1)
+                    val remDistStr = if (remKm >= 100.0) "${remKm.roundToInt()} km" else String.format("%.1f km", remKm)
+                    val remEtaStr = if (remMin >= 60) "${remMin / 60} h ${remMin % 60} min" else "$remMin min"
+                    BharatNavigationService.update(context, r.destName, remEtaStr, remDistStr, r.firstInstruction())
                 }
             }
-            override fun onProviderEnabled(provider: String) = Unit
-            override fun onProviderDisabled(provider: String) = Unit
+        }
+
+        val listener = object : LocationListener {
+            override fun onLocationChanged(location: Location) = applyFixIfBetter(location)
+            override fun onProviderEnabled(provider: String) { isGpsEnabled = isSystemLocationEnabled(context) }
+            override fun onProviderDisabled(provider: String) { isGpsEnabled = isSystemLocationEnabled(context) }
             @Deprecated("Deprecated in Android API")
             override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
         }
 
-        val last = runCatching {
-            lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-                ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-        }.getOrNull()
-        if (last != null) {
-            userLat = last.latitude
-            userLng = last.longitude
-        }
+        // Seed only from a recent last-known fix (< 5 min old, < 150m accuracy)
+        val now = System.currentTimeMillis()
+        val last = listOfNotNull(
+            runCatching { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) }.getOrNull(),
+            runCatching { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) }.getOrNull()
+        ).filter { (now - it.time) < 5 * 60 * 1000L && (!it.hasAccuracy() || it.accuracy <= 150f) }
+            .minByOrNull { if (it.hasAccuracy()) it.accuracy else 999f }
+        if (last != null) applyFixIfBetter(last)
 
-        runCatching { lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1500L, 4f, listener) }
-        runCatching { lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 4000L, 15f, listener) }
+        runCatching { lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 2f, listener) }
+        runCatching { lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 3000L, 10f, listener) }
         onDispose { runCatching { lm.removeUpdates(listener) } }
     }
 
@@ -462,8 +575,10 @@ fun BharatRoadsApp(
             ]}"""
         } else """{"type":"FeatureCollection","features":[]}"""
 
-        val userGeoJson = if (userLat != null && userLng != null) {
-            """{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[$userLng,$userLat]}}]}"""
+        val uLat = userLat
+        val uLng = userLng
+        val userGeoJson = if (uLat != null && uLng != null) {
+            """{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[$uLng,$uLat]}}]}"""
         } else """{"type":"FeatureCollection","features":[]}"""
 
         val drop = droppedPin
@@ -560,46 +675,49 @@ fun BharatRoadsApp(
     }
 
     fun selectPlaceForRoute(place: IndianPlace) {
-        val startLat = userLat ?: 11.2465
-        val startLng = userLng ?: 78.8072
-        val startName = if (userLat != null) "Your Location" else "Kurumbalur"
         searchQuery = place.name
         searchResults = emptyList()
         activeCategoryTitle = null
         keyboard?.hide()
-        calculateAndShowRoute(startName, startLat, startLng, place.name, place.lat, place.lng)
+        val origin = requireLiveOrigin()
+        if (origin != null) {
+            calculateAndShowRoute("Your Location", origin.first, origin.second, place.name, place.lat, place.lng)
+        } else {
+            // Center map on the searched place and drop a pin so user can still inspect it
+            droppedPin = DroppedPin(place.name, place.lat, place.lng)
+            mapLibreRef?.animateCamera(
+                CameraUpdateFactory.newCameraPosition(
+                    CameraPosition.Builder().target(LatLng(place.lat, place.lng)).zoom(13.5).build()
+                ),
+                650
+            )
+        }
     }
 
     fun handleQuickSpot(slot: String, labelFallback: String) {
         val existing = db.getSpot(slot)
         if (existing != null) {
-            val startLat = userLat ?: 11.2465
-            val startLng = userLng ?: 78.8072
+            val origin = requireLiveOrigin() ?: return
             calculateAndShowRoute(
-                if (userLat != null) "Your Location" else "Kurumbalur",
-                startLat, startLng,
+                "Your Location", origin.first, origin.second,
                 existing.label, existing.lat, existing.lng
             )
         } else {
-            val saveLat = userLat ?: 11.2465
-            val saveLng = userLng ?: 78.8072
-            val sub = if (userLat != null) "Saved from GPS" else "Kurumbalur, Tamil Nadu"
-            db.saveSpot(SavedSpot(slot, labelFallback, sub, saveLat, saveLng))
-            savedSpots = db.getAllSavedSpots()
-            statusBanner = "$labelFallback saved. Tap again anytime to navigate."
+            // Never silently save fake Kurumbalur coordinates!
+            editingSpotSlot = slot to labelFallback
         }
     }
 
     fun triggerCategoryDiscovery(label: String, keyword: String) {
         val center = mapLibreRef?.cameraPosition?.target
-        val cLat = userLat ?: center?.latitude ?: 11.2465
-        val cLng = userLng ?: center?.longitude ?: 78.8072
+        val cLat = userLat ?: center?.latitude ?: DEFAULT_CAM_LAT
+        val cLng = userLng ?: center?.longitude ?: DEFAULT_CAM_LNG
         val hits = db.searchNearbyByCategory(keyword, cLat, cLng, radiusKm = 45.0, limit = 8)
         if (hits.isNotEmpty()) {
             activeCategoryTitle = "Nearby $label"
             searchResults = hits
         } else {
-            statusBanner = "Download the Tamil Nadu Offline Bundle in Settings to browse nearby $label."
+            statusBanner = "Run the Tamil Nadu Offline Bundle workflow for nearby $label."
         }
     }
 
@@ -608,7 +726,7 @@ fun BharatRoadsApp(
             .fillMaxSize()
             .background(palette.bgBase)
     ) {
-        // 1. Full-Bleed MapLibre 60fps Canvas
+        // 1. Full-Bleed MapLibre 60fps Canvas (textureMode fixes HyperOS overlay bleed)
         BharatMapCanvas(
             onMapReady = { map ->
                 mapLibreRef = map
@@ -616,16 +734,12 @@ fun BharatRoadsApp(
                 map.uiSettings.isLogoEnabled = false
                 map.uiSettings.isAttributionEnabled = false
                 map.cameraPosition = CameraPosition.Builder()
-                    .target(LatLng(11.2465, 78.8072))
+                    .target(LatLng(DEFAULT_CAM_LAT, DEFAULT_CAM_LNG))
                     .zoom(7.5)
                     .build()
 
                 map.addOnMapLongClickListener { point ->
-                    droppedPin = DroppedPin(
-                        label = "Pinned Location",
-                        lat = point.latitude,
-                        lng = point.longitude
-                    )
+                    droppedPin = DroppedPin("Pinned Location", point.latitude, point.longitude)
                     searchResults = emptyList()
                     activeCategoryTitle = null
                     true
@@ -650,9 +764,8 @@ fun BharatRoadsApp(
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    if (isNavigating && activeRoute != null) {
-                        // Turn-by-Turn Active Navigation Top HUD
-                        val r = activeRoute!!
+                    val navRoute = activeRoute
+                    if (isNavigating && navRoute != null) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -673,7 +786,7 @@ fun BharatRoadsApp(
                                 Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = r.firstInstruction(),
+                                        text = navRoute.firstInstruction(),
                                         color = Color.White,
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 15.sp,
@@ -681,7 +794,7 @@ fun BharatRoadsApp(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "To ${r.destName} \u2022 ${r.highwayName}",
+                                        text = "To ${navRoute.destName} \u2022 ${navRoute.highwayName}",
                                         color = Color.White.copy(alpha = 0.85f),
                                         fontSize = 12.sp,
                                         maxLines = 1,
@@ -742,52 +855,20 @@ fun BharatRoadsApp(
 
                         Spacer(Modifier.height(9.dp))
 
-                        // Google-Style Scrollable Discovery Strip
+                        // Discovery Strip
                         LazyRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             contentPadding = PaddingValues(horizontal = 2.dp)
                         ) {
-                            item {
-                                DiscoveryChip(palette, Icons.Rounded.AutoAwesome, "Ask AI", palette.accentBlue) {
-                                    activeTab = BottomTab.AI
-                                }
-                            }
-                            item {
-                                DiscoveryChip(palette, Icons.Rounded.Home, "Home", palette.accentGlow) {
-                                    handleQuickSpot("HOME", "Home")
-                                }
-                            }
-                            item {
-                                DiscoveryChip(palette, Icons.Rounded.Work, "Work", palette.textSecondary) {
-                                    handleQuickSpot("WORK", "Work")
-                                }
-                            }
-                            item {
-                                DiscoveryChip(palette, Icons.Rounded.LocalGasStation, "Petrol", Color(0xFFEA580C)) {
-                                    triggerCategoryDiscovery("Petrol Bunks", "petrol")
-                                }
-                            }
-                            item {
-                                DiscoveryChip(palette, Icons.Rounded.LocalHospital, "Hospitals", Color(0xFFDC2626)) {
-                                    triggerCategoryDiscovery("Hospitals", "hospital")
-                                }
-                            }
-                            item {
-                                DiscoveryChip(palette, Icons.Rounded.Restaurant, "Restaurants", Color(0xFFD97706)) {
-                                    triggerCategoryDiscovery("Restaurants", "restaurant")
-                                }
-                            }
-                            item {
-                                DiscoveryChip(palette, Icons.Rounded.AccountBalance, "Temples", Color(0xFF7C3AED)) {
-                                    triggerCategoryDiscovery("Temples", "temple")
-                                }
-                            }
-                            item {
-                                DiscoveryChip(palette, Icons.Rounded.WaterDrop, "Dams", Color(0xFF0284C7)) {
-                                    triggerCategoryDiscovery("Dams", "dam")
-                                }
-                            }
+                            item { DiscoveryChip(palette, Icons.Rounded.AutoAwesome, "Ask AI", palette.accentBlue) { activeTab = BottomTab.AI } }
+                            item { DiscoveryChip(palette, Icons.Rounded.Home, "Home", palette.accentGlow) { handleQuickSpot("HOME", "Home") } }
+                            item { DiscoveryChip(palette, Icons.Rounded.Work, "Work", palette.textSecondary) { handleQuickSpot("WORK", "Work") } }
+                            item { DiscoveryChip(palette, Icons.Rounded.LocalGasStation, "Petrol", Color(0xFFEA580C)) { triggerCategoryDiscovery("Petrol Bunks", "petrol") } }
+                            item { DiscoveryChip(palette, Icons.Rounded.LocalHospital, "Hospitals", Color(0xFFDC2626)) { triggerCategoryDiscovery("Hospitals", "hospital") } }
+                            item { DiscoveryChip(palette, Icons.Rounded.Restaurant, "Restaurants", Color(0xFFD97706)) { triggerCategoryDiscovery("Restaurants", "restaurant") } }
+                            item { DiscoveryChip(palette, Icons.Rounded.AccountBalance, "Temples", Color(0xFF7C3AED)) { triggerCategoryDiscovery("Temples", "temple") } }
+                            item { DiscoveryChip(palette, Icons.Rounded.WaterDrop, "Dams", Color(0xFF0284C7)) { triggerCategoryDiscovery("Dams", "dam") } }
                             item {
                                 DiscoveryChip(palette, Icons.Rounded.Star, "Saved", palette.saffron) {
                                     savedSpots = db.getAllSavedSpots()
@@ -797,17 +878,18 @@ fun BharatRoadsApp(
                         }
                     }
 
-                    // Compact Map Mode Status Badge
+                    // Compact Map Mode + Live GPS Accuracy Pills
                     if (!isNavigating && searchResults.isEmpty()) {
                         Spacer(Modifier.height(8.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.Start
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             val badgeText = when {
                                 mapMode == BharatMapMode.SATELLITE_HYBRID -> "Satellite Hybrid"
-                                offlinePackPath != null -> "Offline \u2022 Tamil Nadu"
-                                else -> "Online Vector Map"
+                                offlinePackPath != null -> "Offline \u2022 TN"
+                                else -> "Vector Map"
                             }
                             AdaptiveGlassSurface(
                                 palette = palette,
@@ -829,14 +911,57 @@ fun BharatRoadsApp(
                                     Text(badgeText, color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                                 }
                             }
+
+                            // Live GPS ON/OFF & Accuracy Pill
+                            val gpsDotColor = when {
+                                !hasLocationPerm || !isGpsEnabled -> palette.dangerRed
+                                userLat != null -> palette.indiaGreen
+                                else -> palette.warnAmber
+                            }
+                            val gpsLabel = when {
+                                !hasLocationPerm -> "Allow GPS"
+                                !isGpsEnabled -> "GPS Off \u2022 Turn On"
+                                userLat != null && userAccuracyM != null -> "GPS \u00B1${userAccuracyM!!.roundToInt()}m"
+                                userLat != null -> "GPS Locked"
+                                else -> "Acquiring GPS..."
+                            }
+                            AdaptiveGlassSurface(
+                                palette = palette,
+                                shape = RoundedCornerShape(14.dp),
+                                elevation = 4.dp,
+                                modifier = Modifier.clickable {
+                                    if (!hasLocationPerm) {
+                                        locPermLauncher.launch(
+                                            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                                        )
+                                    } else {
+                                        openLocationSettings(context)
+                                    }
+                                }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(gpsDotColor)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(gpsLabel, color = palette.textPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
                         }
                     }
 
-                    // Search / Nearby Category Dropdown Results
+                    // Search / Nearby Results
                     AnimatedVisibility(visible = searchResults.isNotEmpty()) {
                         AdaptiveGlassSurface(
                             palette = palette,
                             shape = RoundedCornerShape(20.dp),
+                            solid = true,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(top = 8.dp)
@@ -860,7 +985,9 @@ fun BharatRoadsApp(
                                     }
                                 }
                                 searchResults.take(6).forEach { place ->
-                                    val distKm = aiRouter.haversineKm(userLat ?: 11.2465, userLng ?: 78.8072, place.lat, place.lng)
+                                    val uLat = userLat
+                                    val uLng = userLng
+                                    val distKm = if (uLat != null && uLng != null) aiRouter.haversineKm(uLat, uLng, place.lat, place.lng) else null
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -875,12 +1002,14 @@ fun BharatRoadsApp(
                                             Text(displayName, color = palette.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             Text("${place.subtitle} \u2022 ${place.category}", color = palette.textMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         }
-                                        Text(
-                                            if (distKm >= 100) "${distKm.roundToInt()} km" else String.format("%.1f km", distKm),
-                                            color = palette.accentGlow,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
+                                        if (distKm != null) {
+                                            Text(
+                                                if (distKm >= 100) "${distKm.roundToInt()} km" else String.format("%.1f km", distKm),
+                                                color = palette.accentGlow,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -892,20 +1021,22 @@ fun BharatRoadsApp(
                         AdaptiveGlassSurface(
                             palette = palette,
                             shape = RoundedCornerShape(16.dp),
+                            solid = true,
                             modifier = Modifier
                                 .padding(top = 8.dp)
-                                .clickable { statusBanner = null }
+                                .clickable {
+                                    if (!isCalculatingRoute) {
+                                        if (statusBanner?.contains("tap badge") == true) showRouteDiagDialog = true
+                                        statusBanner = null
+                                    }
+                                }
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 if (isCalculatingRoute) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(14.dp),
-                                        strokeWidth = 2.dp,
-                                        color = palette.accentBlue
-                                    )
+                                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = palette.accentBlue)
                                     Spacer(Modifier.width(8.dp))
                                     Text("Calculating road route...", color = palette.textPrimary, fontSize = 12.sp)
                                 } else {
@@ -916,7 +1047,7 @@ fun BharatRoadsApp(
                     }
                 }
 
-                // Right Floating Vertical Stack: Day/Night, Compass, Map Layers, Locate Me
+                // Right Floating Vertical Stack
                 Column(
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
@@ -961,24 +1092,25 @@ fun BharatRoadsApp(
                     )
                     MapSideFab(
                         palette = palette,
-                        icon = Icons.Rounded.MyLocation,
-                        tint = palette.accentBlue,
+                        icon = when {
+                            !hasLocationPerm || !isGpsEnabled -> Icons.Rounded.GpsOff
+                            userLat != null -> Icons.Rounded.MyLocation
+                            else -> Icons.Rounded.GpsNotFixed
+                        },
+                        tint = when {
+                            !hasLocationPerm || !isGpsEnabled -> palette.dangerRed
+                            userLat != null -> palette.accentBlue
+                            else -> palette.warnAmber
+                        },
                         contentDesc = "Locate Me",
                         onClick = {
-                            if (!hasLocationPerm) {
-                                locPermLauncher.launch(
-                                    arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
-                                )
-                            } else {
-                                val lat = userLat ?: 11.2465
-                                val lng = userLng ?: 78.8072
-                                mapLibreRef?.animateCamera(
-                                    CameraUpdateFactory.newCameraPosition(
-                                        CameraPosition.Builder().target(LatLng(lat, lng)).zoom(15.0).build()
-                                    ),
-                                    700
-                                )
-                            }
+                            val origin = requireLiveOrigin() ?: return@MapSideFab
+                            mapLibreRef?.animateCamera(
+                                CameraUpdateFactory.newCameraPosition(
+                                    CameraPosition.Builder().target(LatLng(origin.first, origin.second)).zoom(16.0).build()
+                                ),
+                                700
+                            )
                         }
                     )
                 }
@@ -991,7 +1123,7 @@ fun BharatRoadsApp(
                         modifier = Modifier
                             .align(Alignment.BottomStart)
                             .navigationBarsPadding()
-                            .padding(start = 16.dp, bottom = 192.dp)
+                            .padding(start = 16.dp, bottom = 198.dp)
                             .size(62.dp)
                     ) {
                         Column(
@@ -1005,13 +1137,18 @@ fun BharatRoadsApp(
                     }
                 }
 
-                // Dropped Pin Card (Long-Press Anywhere on Map)
-                val pin = droppedPin
-                if (pin != null && activeRoute == null) {
-                    val dist = aiRouter.haversineKm(userLat ?: 11.2465, userLng ?: 78.8072, pin.lat, pin.lng)
+                // Dropped Pin Card (Long-Press Anywhere on Map or Searched Spot)
+                val currentPin = droppedPin
+                if (currentPin != null && activeRoute == null) {
+                    val uLat = userLat
+                    val uLng = userLng
+                    val distText = if (uLat != null && uLng != null) {
+                        String.format(" \u2022 %.1f km away", aiRouter.haversineKm(uLat, uLng, currentPin.lat, currentPin.lng))
+                    } else ""
                     AdaptiveGlassSurface(
                         palette = palette,
                         shape = RoundedCornerShape(24.dp),
+                        solid = true,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .navigationBarsPadding()
@@ -1023,9 +1160,9 @@ fun BharatRoadsApp(
                                 Icon(Icons.Rounded.PinDrop, null, tint = palette.saffron, modifier = Modifier.size(22.dp))
                                 Spacer(Modifier.width(8.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(pin.label, color = palette.textPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                                    Text(currentPin.label, color = palette.textPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                                     Text(
-                                        String.format("%.5f, %.5f \u2022 %.1f km away", pin.lat, pin.lng, dist),
+                                        String.format("%.5f, %.5f%s", currentPin.lat, currentPin.lng, distText),
                                         color = palette.textMuted,
                                         fontSize = 12.sp
                                     )
@@ -1038,10 +1175,10 @@ fun BharatRoadsApp(
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Button(
                                     onClick = {
+                                        val origin = requireLiveOrigin() ?: return@Button
                                         calculateAndShowRoute(
-                                            if (userLat != null) "Your Location" else "Kurumbalur",
-                                            userLat ?: 11.2465, userLng ?: 78.8072,
-                                            "Pinned Location", pin.lat, pin.lng
+                                            "Your Location", origin.first, origin.second,
+                                            currentPin.label, currentPin.lat, currentPin.lng
                                         )
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = palette.accentBlue),
@@ -1053,9 +1190,9 @@ fun BharatRoadsApp(
                                 OutlinedButton(
                                     onClick = {
                                         val key = "PIN_${System.currentTimeMillis() % 10000}"
-                                        db.saveSpot(SavedSpot(key, "Pinned Spot", String.format("%.4f, %.4f", pin.lat, pin.lng), pin.lat, pin.lng))
+                                        db.saveSpot(SavedSpot(key, currentPin.label, String.format("%.4f, %.4f", currentPin.lat, currentPin.lng), currentPin.lat, currentPin.lng))
                                         savedSpots = db.getAllSavedSpots()
-                                        statusBanner = "Location saved to bookmarks."
+                                        statusBanner = "Saved ${currentPin.label}"
                                     },
                                     border = BorderStroke(1.dp, palette.accentBlue.copy(alpha = 0.5f)),
                                     shape = RoundedCornerShape(14.dp)
@@ -1067,146 +1204,165 @@ fun BharatRoadsApp(
                     }
                 }
 
-                // Floating Route Summary ETA Card
+                // Floating Route Summary ETA Card (with honest Road-Snapped vs Estimate badge)
                 val currentRoute = activeRoute
                 if (currentRoute != null) {
                     AdaptiveGlassSurface(
                         palette = palette,
                         shape = RoundedCornerShape(26.dp),
+                        solid = true,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .navigationBarsPadding()
                             .padding(start = 16.dp, end = 16.dp, bottom = 92.dp)
                             .fillMaxWidth()
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(palette.chipFill)
-                                    .clickable {
-                                        val nextVehicle = when (currentRoute.vehicle) {
-                                            VehicleProfile.CAR -> VehicleProfile.BIKE
-                                            VehicleProfile.BIKE -> VehicleProfile.HEAVY
-                                            VehicleProfile.HEAVY -> VehicleProfile.CAR
-                                        }
-                                        defaultVehicle = nextVehicle
-                                        calculateAndShowRoute(
-                                            currentRoute.originName, currentRoute.originLat, currentRoute.originLng,
-                                            currentRoute.destName, currentRoute.destLat, currentRoute.destLng,
-                                            nextVehicle, currentRoute.avoidTolls, autoFocus = false
-                                        )
-                                    },
-                                contentAlignment = Alignment.Center
+                        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(
-                                    imageVector = when (currentRoute.vehicle) {
-                                        VehicleProfile.CAR -> Icons.Rounded.DirectionsCar
-                                        VehicleProfile.BIKE -> Icons.Rounded.TwoWheeler
-                                        VehicleProfile.HEAVY -> Icons.Rounded.LocalShipping
-                                    },
-                                    contentDescription = currentRoute.vehicle.label,
-                                    tint = palette.textPrimary,
-                                    modifier = Modifier.size(24.dp)
-                                )
-                            }
-
-                            Spacer(Modifier.width(12.dp))
-
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = currentRoute.formattedDuration(),
-                                    color = palette.textPrimary,
-                                    fontSize = 21.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = "${currentRoute.formattedDistance()} \u2022 ${currentRoute.highwayName}",
-                                    color = palette.textSecondary,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = "${currentRoute.originName} \u2192 ${currentRoute.destName}",
-                                    color = palette.textMuted,
-                                    fontSize = 11.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-
-                            IconButton(
-                                onClick = {
-                                    isNavigating = false
-                                    BharatNavigationService.stop(context)
-                                    activeRoute = null
-                                },
-                                modifier = Modifier.size(34.dp)
-                            ) {
-                                Icon(Icons.Rounded.Close, "Close Route", tint = palette.textMuted, modifier = Modifier.size(18.dp))
-                            }
-
-                            Spacer(Modifier.width(4.dp))
-
-                            Box(
-                                modifier = Modifier
-                                    .size(50.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (isNavigating) Brush.linearGradient(listOf(Color(0xFFEF4444), Color(0xFFDC2626)))
-                                        else Brush.linearGradient(listOf(Color(0xFF3B82F6), Color(0xFF1D4ED8)))
-                                    )
-                                    .clickable {
-                                        if (!isNavigating) {
-                                            ensureNotificationPermission()
-                                            if (!hasLocationPerm) {
-                                                locPermLauncher.launch(
-                                                    arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
-                                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(palette.chipFill)
+                                        .clickable {
+                                            val nextVehicle = when (currentRoute.vehicle) {
+                                                VehicleProfile.CAR -> VehicleProfile.BIKE
+                                                VehicleProfile.BIKE -> VehicleProfile.HEAVY
+                                                VehicleProfile.HEAVY -> VehicleProfile.CAR
                                             }
-                                            isNavigating = true
-                                            BharatNavigationService.update(
-                                                context,
-                                                currentRoute.destName,
-                                                currentRoute.formattedDuration(),
-                                                currentRoute.formattedDistance(),
-                                                currentRoute.firstInstruction()
+                                            defaultVehicle = nextVehicle
+                                            calculateAndShowRoute(
+                                                currentRoute.originName, currentRoute.originLat, currentRoute.originLng,
+                                                currentRoute.destName, currentRoute.destLat, currentRoute.destLng,
+                                                nextVehicle, currentRoute.avoidTolls, autoFocus = false
                                             )
-                                            onSpeak(
-                                                "Starting navigation to ${currentRoute.destName}. ${currentRoute.formattedDistance()}, ${currentRoute.formattedDuration()}.",
-                                                voiceEnabled
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = when (currentRoute.vehicle) {
+                                            VehicleProfile.CAR -> Icons.Rounded.DirectionsCar
+                                            VehicleProfile.BIKE -> Icons.Rounded.TwoWheeler
+                                            VehicleProfile.HEAVY -> Icons.Rounded.LocalShipping
+                                        },
+                                        contentDescription = currentRoute.vehicle.label,
+                                        tint = palette.textPrimary,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                }
+
+                                Spacer(Modifier.width(12.dp))
+
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(currentRoute.formattedDuration(), color = palette.textPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                                        val badgeBg = if (currentRoute.isRoadSnapped) palette.indiaGreen.copy(alpha = 0.16f) else palette.warnAmber.copy(alpha = 0.18f)
+                                        val badgeFg = if (currentRoute.isRoadSnapped) palette.indiaGreen else palette.warnAmber
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(badgeBg)
+                                                .clickable { showRouteDiagDialog = true }
+                                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                                        ) {
+                                            Text(
+                                                if (currentRoute.isRoadSnapped) currentRoute.engineSource else "Estimate Only",
+                                                color = badgeFg,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold
                                             )
-                                            mapLibreRef?.animateCamera(
-                                                CameraUpdateFactory.newCameraPosition(
-                                                    CameraPosition.Builder()
-                                                        .target(LatLng(userLat ?: currentRoute.originLat, userLng ?: currentRoute.originLng))
-                                                        .zoom(15.2)
-                                                        .tilt(42.0)
-                                                        .build()
-                                                ),
-                                                800
-                                            )
-                                        } else {
-                                            isNavigating = false
-                                            BharatNavigationService.stop(context)
-                                            statusBanner = "Navigation paused"
                                         }
+                                    }
+                                    Text(
+                                        text = "${currentRoute.formattedDistance()} \u2022 ${currentRoute.highwayName}",
+                                        color = palette.textSecondary,
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${currentRoute.originName} \u2192 ${currentRoute.destName}",
+                                        color = palette.textMuted,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                IconButton(
+                                    onClick = {
+                                        if (isNavigating) stopActiveNavigation()
+                                        activeRoute = null
                                     },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = if (isNavigating) Icons.Rounded.Stop else Icons.Rounded.Navigation,
-                                    contentDescription = "Navigate",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(24.dp)
-                                )
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Close, "Close Route", tint = palette.textMuted, modifier = Modifier.size(18.dp))
+                                }
+
+                                Spacer(Modifier.width(4.dp))
+
+                                Box(
+                                    modifier = Modifier
+                                        .size(50.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (isNavigating) Brush.linearGradient(listOf(Color(0xFFEF4444), Color(0xFFDC2626)))
+                                            else Brush.linearGradient(listOf(Color(0xFF3B82F6), Color(0xFF1D4ED8)))
+                                        )
+                                        .clickable {
+                                            if (!isNavigating) {
+                                                ensureNotificationPermission()
+                                                if (!hasLocationPerm) {
+                                                    locPermLauncher.launch(
+                                                        arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                                                    )
+                                                    return@clickable
+                                                }
+                                                if (!isSystemLocationEnabled(context)) {
+                                                    showGpsOnDialog = true
+                                                    return@clickable
+                                                }
+                                                isNavigating = true
+                                                BharatNavigationService.update(
+                                                    context,
+                                                    currentRoute.destName,
+                                                    currentRoute.formattedDuration(),
+                                                    currentRoute.formattedDistance(),
+                                                    currentRoute.firstInstruction()
+                                                )
+                                                onSpeak(
+                                                    "Starting navigation to ${currentRoute.destName}. ${currentRoute.formattedDistance()}, ${currentRoute.formattedDuration()}.",
+                                                    voiceEnabled
+                                                )
+                                                mapLibreRef?.animateCamera(
+                                                    CameraUpdateFactory.newCameraPosition(
+                                                        CameraPosition.Builder()
+                                                            .target(LatLng(userLat ?: currentRoute.originLat, userLng ?: currentRoute.originLng))
+                                                            .zoom(15.2)
+                                                            .tilt(42.0)
+                                                            .build()
+                                                    ),
+                                                    800
+                                                )
+                                            } else {
+                                                stopActiveNavigation()
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = if (isNavigating) Icons.Rounded.Stop else Icons.Rounded.Navigation,
+                                        contentDescription = "Navigate",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -1256,7 +1412,7 @@ fun BharatRoadsApp(
                                 vehicle, noToll, offlineTarPath, context.cacheDir
                             )
                             isCalculatingRoute = false
-                            val reply = "${updated.originName} \u2192 ${updated.destName} (${vehicle.label}${if (noToll) ", Toll-Free" else ""}): ${updated.formattedDistance()}, ${updated.formattedDuration()} via ${updated.highwayName}."
+                            val reply = "${updated.originName} \u2192 ${updated.destName} (${vehicle.label}${if (noToll) ", Toll-Free" else ""}): ${updated.formattedDistance()}, ${updated.formattedDuration()} via ${updated.highwayName} \u2022 ${updated.engineSource}."
                             aiMessages.add(AiMessage(System.nanoTime(), false, reply, updated))
                             activeRoute = updated
                         }
@@ -1272,6 +1428,25 @@ fun BharatRoadsApp(
                         isDark = !isDark
                         if (mapMode == BharatMapMode.STANDARD_DAY || mapMode == BharatMapMode.TWILIGHT_NIGHT) {
                             mapMode = if (isDark) BharatMapMode.TWILIGHT_NIGHT else BharatMapMode.STANDARD_DAY
+                        }
+                    },
+                    isGpsEnabled = isGpsEnabled,
+                    hasLocationPerm = hasLocationPerm,
+                    userLat = userLat,
+                    userLng = userLng,
+                    userAccuracyM = userAccuracyM,
+                    gpsOffReminder = gpsOffReminder,
+                    onToggleGpsReminder = {
+                        gpsOffReminder = it
+                        prefs.edit().putBoolean("gps_off_reminder", it).apply()
+                    },
+                    onOpenGpsSettings = {
+                        if (!hasLocationPerm) {
+                            locPermLauncher.launch(
+                                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                            )
+                        } else {
+                            openLocationSettings(context)
                         }
                     },
                     selectedLang = selectedLang,
@@ -1321,7 +1496,7 @@ fun BharatRoadsApp(
                                     offlinePackPath = packManager.activeOfflinePmTilesPath()
                                     offlineTarPath = packManager.activeOfflineValhallaTarPath()
                                     offlinePlacesReady = packManager.isFullPlacesDbReady()
-                                    statusBanner = "${pack.title} installed and active."
+                                    statusBanner = packManager.lastBundleNotice.ifBlank { "${pack.title} installed." }
                                 }.onFailure { err ->
                                     statusBanner = err.message ?: "Pack download failed"
                                 }
@@ -1350,7 +1525,7 @@ fun BharatRoadsApp(
             }
         }
 
-        // 3. Bottom 3-Tab Floating Dock (Auto-hides cleanly when typing so input is never blocked)
+        // 3. Bottom 3-Tab Floating Dock (auto-hides when keyboard opens)
         if (!isKeyboardOpen) {
             AdaptiveGlassSurface(
                 palette = palette,
@@ -1374,7 +1549,203 @@ fun BharatRoadsApp(
             }
         }
 
-        // 4-Mode Map Layers Modal
+        // Dialog: Turn on GPS
+        if (showGpsOnDialog) {
+            AlertDialog(
+                onDismissRequest = { showGpsOnDialog = false },
+                containerColor = palette.panelSolid,
+                icon = { Icon(Icons.Rounded.GpsOff, null, tint = palette.dangerRed) },
+                title = { Text("Turn on GPS Location", color = palette.textPrimary, fontWeight = FontWeight.Bold) },
+                text = {
+                    Text(
+                        "Your device GPS is currently off. Turn it on so BHARAT ROADS can locate you accurately without using fallback coordinates.",
+                        color = palette.textSecondary,
+                        fontSize = 14.sp
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showGpsOnDialog = false
+                            openLocationSettings(context)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.accentBlue)
+                    ) { Text("Open GPS Settings", color = Color.White) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showGpsOnDialog = false }) { Text("Not now", color = palette.textMuted) }
+                }
+            )
+        }
+
+        // Dialog: Forgot to Turn Off GPS Reminder
+        if (showGpsOffReminderDialog) {
+            AlertDialog(
+                onDismissRequest = { showGpsOffReminderDialog = false },
+                containerColor = palette.panelSolid,
+                icon = { Icon(Icons.Rounded.BatterySaver, null, tint = palette.indiaGreen) },
+                title = { Text("Turn off GPS?", color = palette.textPrimary, fontWeight = FontWeight.Bold) },
+                text = {
+                    Text(
+                        "Navigation has stopped. Open Location Settings to turn off GPS and save battery.",
+                        color = palette.textSecondary,
+                        fontSize = 14.sp
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showGpsOffReminderDialog = false
+                            openLocationSettings(context)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.accentBlue)
+                    ) { Text("Location Settings", color = Color.White) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showGpsOffReminderDialog = false }) { Text("Keep On", color = palette.textMuted) }
+                }
+            )
+        }
+
+        // Dialog: Route Engine Diagnostics
+        if (showRouteDiagDialog) {
+            AlertDialog(
+                onDismissRequest = { showRouteDiagDialog = false },
+                containerColor = palette.panelSolid,
+                title = { Text("Route Engine Info", color = palette.textPrimary, fontWeight = FontWeight.Bold) },
+                text = {
+                    val r = activeRoute
+                    val msg = if (r?.isRoadSnapped == true) {
+                        "This route follows real mapped roads using ${r.engineSource}."
+                    } else {
+                        "Showing straight-line estimate only.\n\nDetails: ${aiRouter.lastRoutingDiagnostic.ifBlank { "No internet connection or offline Valhalla graph not installed yet." }}"
+                    }
+                    Text(msg, color = palette.textSecondary, fontSize = 13.sp)
+                },
+                confirmButton = {
+                    TextButton(onClick = { showRouteDiagDialog = false }) { Text("OK", color = palette.accentBlue) }
+                }
+            )
+        }
+
+        // Dialog: Set / Edit Home or Work (Exact GPS or Search â€” zero fake saves!)
+        val slotToEdit = editingSpotSlot
+        if (slotToEdit != null) {
+            var spotSearch by remember { mutableStateOf("") }
+            val spotMatches = remember(spotSearch) {
+                if (spotSearch.length >= 2) db.searchPlaces(spotSearch, 6) else emptyList()
+            }
+            AlertDialog(
+                onDismissRequest = { editingSpotSlot = null },
+                containerColor = palette.panelSolid,
+                title = { Text("Set ${slotToEdit.second}", color = palette.textPrimary, fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        val uLat = userLat
+                        val uLng = userLng
+                        Button(
+                            onClick = {
+                                if (!hasLocationPerm) {
+                                    editingSpotSlot = null
+                                    locPermLauncher.launch(
+                                        arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                                    )
+                                } else if (!isSystemLocationEnabled(context)) {
+                                    editingSpotSlot = null
+                                    showGpsOnDialog = true
+                                } else if (uLat != null && uLng != null) {
+                                    val accStr = userAccuracyM?.let { " (\u00B1${it.roundToInt()}m)" } ?: ""
+                                    db.saveSpot(
+                                        SavedSpot(
+                                            slotToEdit.first,
+                                            slotToEdit.second,
+                                            String.format("%.5f, %.5f%s", uLat, uLng, accStr),
+                                            uLat,
+                                            uLng
+                                        )
+                                    )
+                                    savedSpots = db.getAllSavedSpots()
+                                    editingSpotSlot = null
+                                    statusBanner = "${slotToEdit.second} saved from exact GPS$accStr."
+                                } else {
+                                    statusBanner = "Waiting for GPS lock. Try again or search below."
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.accentBlue),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Rounded.MyLocation, null, tint = Color.White, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                if (uLat != null && uLng != null) "Use Current GPS" else "Enable / Wait for GPS",
+                                color = Color.White
+                            )
+                        }
+
+                        if (uLat != null && uLng != null) {
+                            Text(
+                                String.format("Current GPS: %.5f, %.5f (%s)", uLat, uLng, userAccuracyM?.let { "\u00B1${it.roundToInt()}m" } ?: "locked"),
+                                color = palette.indiaGreen,
+                                fontSize = 11.sp
+                            )
+                        }
+
+                        HorizontalDivider(color = palette.chipFill)
+                        Text("Or pick a town/place:", color = palette.textMuted, fontSize = 12.sp)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(palette.chipFill)
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            if (spotSearch.isEmpty()) Text("Search place...", color = palette.textMuted, fontSize = 13.sp)
+                            BasicTextField(
+                                value = spotSearch,
+                                onValueChange = { spotSearch = it },
+                                singleLine = true,
+                                textStyle = TextStyle(color = palette.textPrimary, fontSize = 13.sp),
+                                cursorBrush = SolidColor(palette.accentBlue),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        if (spotMatches.isNotEmpty()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                spotMatches.take(4).forEach { p ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(palette.chipFill)
+                                            .clickable {
+                                                db.saveSpot(SavedSpot(slotToEdit.first, p.name, p.subtitle, p.lat, p.lng))
+                                                savedSpots = db.getAllSavedSpots()
+                                                editingSpotSlot = null
+                                                statusBanner = "${slotToEdit.second} set to ${p.name}."
+                                            }
+                                            .padding(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(Icons.Rounded.Place, null, tint = palette.accentBlue, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(8.dp))
+                                        Column {
+                                            Text(p.name, color = palette.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                            Text(p.subtitle, color = palette.textMuted, fontSize = 11.sp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { editingSpotSlot = null }) { Text("Cancel", color = palette.textMuted) }
+                }
+            )
+        }
+
+        // Dialog: Map Style & Layers
         if (showLayersDialog) {
             AlertDialog(
                 onDismissRequest = { showLayersDialog = false },
@@ -1389,11 +1760,7 @@ fun BharatRoadsApp(
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(14.dp))
                                     .background(if (selected) palette.accentBlue.copy(alpha = 0.14f) else palette.chipFill)
-                                    .border(
-                                        width = 1.dp,
-                                        color = if (selected) palette.accentBlue else Color.Transparent,
-                                        shape = RoundedCornerShape(14.dp)
-                                    )
+                                    .border(1.dp, if (selected) palette.accentBlue else Color.Transparent, RoundedCornerShape(14.dp))
                                     .clickable {
                                         mapMode = mode
                                         if (mode == BharatMapMode.STANDARD_DAY) isDark = false
@@ -1407,9 +1774,7 @@ fun BharatRoadsApp(
                                     Text(mode.label, color = palette.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                                     Text(mode.subtitle, color = palette.textMuted, fontSize = 11.sp)
                                 }
-                                if (selected) {
-                                    Icon(Icons.Rounded.CheckCircle, null, tint = palette.accentBlue, modifier = Modifier.size(20.dp))
-                                }
+                                if (selected) Icon(Icons.Rounded.CheckCircle, null, tint = palette.accentBlue, modifier = Modifier.size(20.dp))
                             }
                         }
                         HorizontalDivider(color = palette.chipFill)
@@ -1420,7 +1785,7 @@ fun BharatRoadsApp(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("Bilingual Map Labels", color = palette.textPrimary, fontWeight = FontWeight.Medium, fontSize = 13.sp)
-                                Text("English + ${selectedLang.englishName} on roads & towns", color = palette.textMuted, fontSize = 11.sp)
+                                Text("English + ${selectedLang.englishName}", color = palette.textMuted, fontSize = 11.sp)
                             }
                             Switch(
                                 checked = bilingualEnabled,
@@ -1434,14 +1799,12 @@ fun BharatRoadsApp(
                     }
                 },
                 confirmButton = {
-                    TextButton(onClick = { showLayersDialog = false }) {
-                        Text("Done", color = palette.accentBlue, fontWeight = FontWeight.SemiBold)
-                    }
+                    TextButton(onClick = { showLayersDialog = false }) { Text("Done", color = palette.accentBlue, fontWeight = FontWeight.SemiBold) }
                 }
             )
         }
 
-        // 24 Indian Languages Picker Modal
+        // Dialog: 24 Indian Languages Picker
         if (showLanguageDialog) {
             var langFilter by remember { mutableStateOf("") }
             val filtered = remember(langFilter) {
@@ -1463,9 +1826,7 @@ fun BharatRoadsApp(
                                 .background(palette.chipFill)
                                 .padding(horizontal = 12.dp, vertical = 10.dp)
                         ) {
-                            if (langFilter.isEmpty()) {
-                                Text("Search language (Tamil, Hindi, Urdu, Rajasthani...)", color = palette.textMuted, fontSize = 12.sp)
-                            }
+                            if (langFilter.isEmpty()) Text("Search Tamil, Hindi, Urdu, Rajasthani...", color = palette.textMuted, fontSize = 12.sp)
                             BasicTextField(
                                 value = langFilter,
                                 onValueChange = { langFilter = it },
@@ -1502,24 +1863,34 @@ fun BharatRoadsApp(
                     }
                 },
                 confirmButton = {
-                    TextButton(onClick = { showLanguageDialog = false }) {
-                        Text("Close", color = palette.accentBlue)
-                    }
+                    TextButton(onClick = { showLanguageDialog = false }) { Text("Close", color = palette.accentBlue) }
                 }
             )
         }
 
-        // Saved Places Modal
+        // Dialog: Saved Places (with Edit & Delete for Home/Work)
         if (showSavedDialog) {
             AlertDialog(
                 onDismissRequest = { showSavedDialog = false },
                 containerColor = palette.panelSolid,
                 title = { Text("Saved Places", color = palette.textPrimary, fontWeight = FontWeight.SemiBold) },
                 text = {
-                    if (savedSpots.isEmpty()) {
-                        Text("Tap Home, Work, or long-press anywhere on the map to save locations offline.", color = palette.textSecondary, fontSize = 14.sp)
-                    } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = { showSavedDialog = false; editingSpotSlot = "HOME" to "Home" },
+                                border = BorderStroke(1.dp, palette.accentBlue.copy(alpha = 0.4f)),
+                                modifier = Modifier.weight(1f)
+                            ) { Text("Edit Home", color = palette.textPrimary, fontSize = 12.sp) }
+                            OutlinedButton(
+                                onClick = { showSavedDialog = false; editingSpotSlot = "WORK" to "Work" },
+                                border = BorderStroke(1.dp, palette.accentBlue.copy(alpha = 0.4f)),
+                                modifier = Modifier.weight(1f)
+                            ) { Text("Edit Work", color = palette.textPrimary, fontSize = 12.sp) }
+                        }
+                        if (savedSpots.isEmpty()) {
+                            Text("No saved places yet. Use Edit Home/Work above or long-press on the map.", color = palette.textSecondary, fontSize = 13.sp)
+                        } else {
                             savedSpots.forEach { spot ->
                                 Row(
                                     modifier = Modifier
@@ -1530,20 +1901,31 @@ fun BharatRoadsApp(
                                             showSavedDialog = false
                                             handleQuickSpot(spot.slot, spot.label)
                                         }
-                                        .padding(12.dp),
+                                        .padding(10.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(Icons.Rounded.Place, null, tint = palette.accentBlue)
-                                    Spacer(Modifier.width(10.dp))
+                                    Icon(Icons.Rounded.Place, null, tint = palette.accentBlue, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text(spot.label, color = palette.textPrimary, fontWeight = FontWeight.SemiBold)
-                                        Text(spot.subtitle, color = palette.textMuted, fontSize = 12.sp)
+                                        Text(spot.label, color = palette.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                        Text(spot.subtitle, color = palette.textMuted, fontSize = 11.sp)
                                     }
-                                    IconButton(onClick = {
-                                        db.deleteSpot(spot.slot)
-                                        savedSpots = db.getAllSavedSpots()
-                                    }) {
-                                        Icon(Icons.Rounded.DeleteOutline, "Remove", tint = palette.textMuted)
+                                    if (spot.slot == "HOME" || spot.slot == "WORK") {
+                                        IconButton(
+                                            onClick = { showSavedDialog = false; editingSpotSlot = spot.slot to spot.label },
+                                            modifier = Modifier.size(30.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.Edit, "Edit", tint = palette.accentBlue, modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            db.deleteSpot(spot.slot)
+                                            savedSpots = db.getAllSavedSpots()
+                                        },
+                                        modifier = Modifier.size(30.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.DeleteOutline, "Remove", tint = palette.textMuted, modifier = Modifier.size(16.dp))
                                     }
                                 }
                             }
@@ -1551,9 +1933,7 @@ fun BharatRoadsApp(
                     }
                 },
                 confirmButton = {
-                    TextButton(onClick = { showSavedDialog = false }) {
-                        Text("Close", color = palette.accentBlue)
-                    }
+                    TextButton(onClick = { showSavedDialog = false }) { Text("Close", color = palette.accentBlue) }
                 }
             )
         }
@@ -1564,7 +1944,10 @@ fun BharatRoadsApp(
 private fun BharatMapCanvas(onMapReady: (MapLibreMap) -> Unit) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val mapView = remember { MapView(context).apply { onCreate(null) } }
+    val mapView = remember {
+        val options = MapLibreMapOptions.createFromAttributes(context, null).textureMode(true)
+        MapView(context, options).apply { onCreate(null) }
+    }
 
     DisposableEffect(lifecycleOwner, mapView) {
         val observer = LifecycleEventObserver { _, event ->
@@ -1675,6 +2058,28 @@ private fun DockTabItem(
 }
 
 @Composable
+private fun PackPartChip(palette: BharatPalette, label: String, ready: Boolean) {
+    val bg = if (ready) palette.indiaGreen.copy(alpha = 0.14f) else palette.warnAmber.copy(alpha = 0.16f)
+    val fg = if (ready) palette.indiaGreen else palette.warnAmber
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(bg)
+            .padding(horizontal = 7.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = if (ready) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
+            contentDescription = null,
+            tint = fg,
+            modifier = Modifier.size(12.dp)
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(label, color = fg, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
 private fun BharatAiScreen(
     palette: BharatPalette,
     messages: List<AiMessage>,
@@ -1697,7 +2102,7 @@ private fun BharatAiScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.bgBase.copy(alpha = 0.94f))
+            .background(palette.bgBase) // Fully opaque - zero map label bleed
             .statusBarsPadding()
             .navigationBarsPadding()
             .imePadding()
@@ -1708,7 +2113,7 @@ private fun BharatAiScreen(
             Spacer(Modifier.width(10.dp))
             Column {
                 Text("Bharat AI", color = palette.textPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                Text("Offline Indian Route Assistant", color = palette.textMuted, fontSize = 12.sp)
+                Text("Indian Route Assistant", color = palette.textMuted, fontSize = 12.sp)
             }
         }
 
@@ -1719,7 +2124,8 @@ private fun BharatAiScreen(
                 AdaptiveGlassSurface(
                     palette = palette,
                     shape = RoundedCornerShape(14.dp),
-                    elevation = 3.dp,
+                    elevation = 2.dp,
+                    solid = true,
                     modifier = Modifier.clickable { onSend(prompt) }
                 ) {
                     Text(prompt, color = palette.textSecondary, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
@@ -1742,6 +2148,7 @@ private fun BharatAiScreen(
                     AdaptiveGlassSurface(
                         palette = palette,
                         shape = RoundedCornerShape(20.dp),
+                        solid = true,
                         modifier = Modifier.fillMaxWidth(if (msg.isUser) 0.84f else 0.96f)
                     ) {
                         Column(modifier = Modifier.padding(14.dp)) {
@@ -1773,7 +2180,7 @@ private fun BharatAiScreen(
                                         Spacer(Modifier.height(4.dp))
                                         Text(
                                             "${r.formattedDistance()}  \u2022  ${r.formattedDuration()} (${r.vehicle.label})",
-                                            color = palette.indiaGreen,
+                                            color = if (r.isRoadSnapped) palette.indiaGreen else palette.warnAmber,
                                             fontWeight = FontWeight.Bold,
                                             fontSize = 16.sp
                                         )
@@ -1787,9 +2194,7 @@ private fun BharatAiScreen(
                                                 colors = ButtonDefaults.buttonColors(containerColor = palette.accentBlue),
                                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                                                 shape = RoundedCornerShape(12.dp)
-                                            ) {
-                                                Text("View on Map", color = Color.White, fontSize = 12.sp)
-                                            }
+                                            ) { Text("View on Map", color = Color.White, fontSize = 12.sp) }
                                             OutlinedButton(
                                                 onClick = {
                                                     val alt = if (r.vehicle == VehicleProfile.BIKE) VehicleProfile.CAR else VehicleProfile.BIKE
@@ -1798,17 +2203,13 @@ private fun BharatAiScreen(
                                                 border = BorderStroke(1.dp, palette.textMuted.copy(alpha = 0.35f)),
                                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                                 shape = RoundedCornerShape(12.dp)
-                                            ) {
-                                                Text(if (r.vehicle == VehicleProfile.BIKE) "By Car" else "By Bike", color = palette.textPrimary, fontSize = 12.sp)
-                                            }
+                                            ) { Text(if (r.vehicle == VehicleProfile.BIKE) "By Car" else "By Bike", color = palette.textPrimary, fontSize = 12.sp) }
                                             OutlinedButton(
                                                 onClick = { onSwitchRouteMode(r, r.vehicle, !r.avoidTolls) },
                                                 border = BorderStroke(1.dp, palette.textMuted.copy(alpha = 0.35f)),
                                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                                 shape = RoundedCornerShape(12.dp)
-                                            ) {
-                                                Text(if (r.avoidTolls) "With Tolls" else "No Tolls", color = palette.textPrimary, fontSize = 12.sp)
-                                            }
+                                            ) { Text(if (r.avoidTolls) "With Tolls" else "No Tolls", color = palette.textPrimary, fontSize = 12.sp) }
                                         }
                                     }
                                 }
@@ -1831,10 +2232,10 @@ private fun BharatAiScreen(
 
         Spacer(Modifier.height(10.dp))
 
-        // Input Bar (Lifts cleanly above keyboard via imePadding)
         AdaptiveGlassSurface(
             palette = palette,
             shape = RoundedCornerShape(26.dp),
+            solid = true,
             modifier = Modifier.fillMaxWidth()
         ) {
             Row(
@@ -1844,9 +2245,7 @@ private fun BharatAiScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Box(modifier = Modifier.weight(1f)) {
-                    if (input.isEmpty()) {
-                        Text("Ask e.g. Salem to Erode...", color = palette.textMuted, fontSize = 14.sp)
-                    }
+                    if (input.isEmpty()) Text("Ask e.g. Salem to Erode...", color = palette.textMuted, fontSize = 14.sp)
                     BasicTextField(
                         value = input,
                         onValueChange = onInputChange,
@@ -1881,6 +2280,14 @@ private fun BharatSettingsScreen(
     palette: BharatPalette,
     isDark: Boolean,
     onToggleDark: () -> Unit,
+    isGpsEnabled: Boolean,
+    hasLocationPerm: Boolean,
+    userLat: Double?,
+    userLng: Double?,
+    userAccuracyM: Float?,
+    gpsOffReminder: Boolean,
+    onToggleGpsReminder: (Boolean) -> Unit,
+    onOpenGpsSettings: () -> Unit,
     selectedLang: IndianLanguage,
     bilingualEnabled: Boolean,
     onToggleBilingual: (Boolean) -> Unit,
@@ -1911,7 +2318,7 @@ private fun BharatSettingsScreen(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.bgBase.copy(alpha = 0.96f))
+            .background(palette.bgBase) // Fully opaque - zero map label bleed
             .statusBarsPadding()
             .navigationBarsPadding()
             .padding(horizontal = 16.dp),
@@ -1920,66 +2327,160 @@ private fun BharatSettingsScreen(
     ) {
         item {
             Text("Settings", color = palette.textPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-            Text("BHARAT ROADS v0.2.0 \u2022 Zero Ads \u2022 Zero Telemetry", color = palette.textMuted, fontSize = 12.sp)
+            Text("BHARAT ROADS v0.3.0 \u2022 Zero Ads \u2022 Zero Telemetry", color = palette.textMuted, fontSize = 12.sp)
         }
 
-        // Support Independent Development (Direct-to-UPI Apps)
+        // 1. GPS & Location Accuracy Card
         item {
-            AdaptiveGlassSurface(palette = palette, shape = RoundedCornerShape(22.dp)) {
+            AdaptiveGlassSurface(palette = palette, shape = RoundedCornerShape(22.dp), solid = true) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.Favorite, null, tint = Color(0xFFEF4444), modifier = Modifier.size(20.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Column {
-                            Text(SupportUpiHelper.DISPLAY_NAME, color = palette.textPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                            Text("100% Free & Ad-Free \u2022 Voluntary UPI Support", color = palette.textMuted, fontSize = 12.sp)
-                        }
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(null to "Any", "29" to "\u20B929", "50" to "\u20B950", "100" to "\u20B9100").forEach { (amt, label) ->
-                            val picked = selectedDonationAmt == amt
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(if (picked) palette.accentBlue else palette.chipFill)
-                                    .clickable { selectedDonationAmt = amt }
-                                    .padding(vertical = 8.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(label, color = if (picked) Color.White else palette.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Icon(
+                            imageVector = if (hasLocationPerm && isGpsEnabled) Icons.Rounded.GpsFixed else Icons.Rounded.GpsOff,
+                            contentDescription = null,
+                            tint = if (hasLocationPerm && isGpsEnabled) palette.indiaGreen else palette.dangerRed,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("GPS & Location Accuracy", color = palette.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            val detail = when {
+                                !hasLocationPerm -> "Location permission required"
+                                !isGpsEnabled -> "System GPS is OFF"
+                                userLat != null && userLng != null ->
+                                    String.format("Locked: %.5f, %.5f (%s)", userLat, userLng, userAccuracyM?.let { "\u00B1${it.roundToInt()}m" } ?: "active")
+                                else -> "GPS is ON \u2022 Waiting for satellite fix..."
                             }
+                            Text(detail, color = if (hasLocationPerm && isGpsEnabled) palette.textSecondary else palette.dangerRed, fontSize = 12.sp)
                         }
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { onPayUpi(selectedDonationAmt) },
-                            colors = ButtonDefaults.buttonColors(containerColor = palette.accentBlue),
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Pay via UPI App", color = Color.White, fontWeight = FontWeight.SemiBold)
-                        }
-                        OutlinedButton(
-                            onClick = onCopyUpi,
-                            border = BorderStroke(1.dp, palette.textMuted.copy(alpha = 0.35f)),
-                            shape = RoundedCornerShape(14.dp)
-                        ) {
-                            Icon(Icons.Rounded.ContentCopy, null, tint = palette.textPrimary, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Copy ID", color = palette.textPrimary, fontSize = 12.sp)
-                        }
+                    Button(
+                        onClick = onOpenGpsSettings,
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.accentBlue),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            when {
+                                !hasLocationPerm -> "Allow Location Permission"
+                                isGpsEnabled -> "Open GPS Settings (Turn Off / High Accuracy)"
+                                else -> "Turn On GPS in Settings"
+                            },
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
-                    Text("UPI ID: ${SupportUpiHelper.UPI_ID}", color = palette.textMuted, fontSize = 11.sp)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Remind to turn off GPS", color = palette.textPrimary, fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                            Text("Prompt to save battery after stopping navigation", color = palette.textMuted, fontSize = 11.sp)
+                        }
+                        Switch(checked = gpsOffReminder, onCheckedChange = onToggleGpsReminder, colors = bharatSwitchColors(palette))
+                    }
                 }
             }
         }
 
-        // Indian Languages & Bilingual Map Labels
+        // 2. Offline India Map Packs (Honest 3-file chips)
         item {
-            AdaptiveGlassSurface(palette = palette, shape = RoundedCornerShape(22.dp)) {
+            AdaptiveGlassSurface(palette = palette, shape = RoundedCornerShape(22.dp), solid = true) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Column {
+                        Text("Offline India Map Packs", color = palette.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                        val statusText = when {
+                            offlinePackActive && offlinePlacesReady && offlineRoutingReady -> "Full 3-in-1 Offline Bundle Active"
+                            offlinePackActive -> "Partial bundle \u2022 Run packs-tn-v2 workflow for missing parts"
+                            else -> "Download Tamil Nadu bundle for offline navigation"
+                        }
+                        Text(
+                            statusText,
+                            color = if (offlinePackActive && offlinePlacesReady && offlineRoutingReady) palette.indiaGreen else palette.warnAmber,
+                            fontSize = 12.sp
+                        )
+                    }
+
+                    packManager.catalog.forEach { pack ->
+                        val installed = packManager.isInstalled(pack.fileName)
+                        val isDownloading = downloadingPackId == pack.id
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(palette.chipFill)
+                                .padding(12.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(pack.title, color = palette.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                    Text(pack.regionNote, color = palette.textMuted, fontSize = 11.sp)
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                when {
+                                    !pack.isAvailableNow -> Text("Soon", color = palette.textMuted, fontSize = 12.sp)
+                                    isDownloading -> Text("$downloadProgress%", color = palette.accentBlue, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                    installed -> {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(packManager.getInstalledSizeMb(pack.fileName), color = palette.indiaGreen, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                            IconButton(onClick = { onDownloadPack(pack) }, modifier = Modifier.size(30.dp)) {
+                                                Icon(Icons.Rounded.Refresh, "Check Update", tint = palette.accentBlue, modifier = Modifier.size(18.dp))
+                                            }
+                                            IconButton(onClick = { onDeletePack(pack) }, modifier = Modifier.size(30.dp)) {
+                                                Icon(Icons.Rounded.DeleteOutline, "Delete Pack", tint = palette.textMuted, modifier = Modifier.size(18.dp))
+                                            }
+                                        }
+                                    }
+                                    else -> {
+                                        Button(
+                                            onClick = { onDownloadPack(pack) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = palette.accentBlue),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                            shape = RoundedCornerShape(10.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.Download, null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Get", color = Color.White, fontSize = 12.sp)
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (pack.id == "tn") {
+                                Spacer(Modifier.height(8.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    PackPartChip(palette, if (offlinePackActive) "Map ${packManager.fileSizeMb("tamil-nadu.pmtiles")}" else "Map Missing", offlinePackActive)
+                                    PackPartChip(palette, if (offlinePlacesReady) "POIs Ready" else "POIs Missing", offlinePlacesReady)
+                                    PackPartChip(palette, if (offlineRoutingReady) "Routing Ready" else "Routing Missing", offlineRoutingReady)
+                                }
+                            }
+
+                            if (isDownloading) {
+                                Spacer(Modifier.height(6.dp))
+                                LinearProgressIndicator(
+                                    progress = { downloadProgress / 100f },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = palette.accentBlue
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Map & Voice Language
+        item {
+            AdaptiveGlassSurface(palette = palette, shape = RoundedCornerShape(22.dp), solid = true) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(
                         modifier = Modifier
@@ -2025,86 +2526,9 @@ private fun BharatSettingsScreen(
             }
         }
 
-        // Offline Map Pack Manager
+        // 4. Display & Performance
         item {
-            AdaptiveGlassSurface(palette = palette, shape = RoundedCornerShape(22.dp)) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Column {
-                        Text("Offline India Map Packs", color = palette.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                        val statusText = when {
-                            offlinePackActive && offlinePlacesReady && offlineRoutingReady -> "Full 3-in-1 Offline Bundle Active"
-                            offlinePackActive && offlinePlacesReady -> "Offline Map + Local Places DB Active"
-                            offlinePackActive -> "Offline Vector Map Active \u2022 Tap Update for Full POIs & Routing"
-                            else -> "Download Tamil Nadu bundle for 100% offline navigation"
-                        }
-                        Text(statusText, color = if (offlinePackActive) palette.indiaGreen else palette.textMuted, fontSize = 12.sp)
-                    }
-
-                    packManager.catalog.forEach { pack ->
-                        val installed = packManager.isInstalled(pack.fileName)
-                        val isDownloading = downloadingPackId == pack.id
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(palette.chipFill)
-                                .padding(12.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(pack.title, color = palette.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                                    Text(pack.regionNote, color = palette.textMuted, fontSize = 11.sp)
-                                }
-                                Spacer(Modifier.width(8.dp))
-                                when {
-                                    !pack.isAvailableNow -> Text("Soon", color = palette.textMuted, fontSize = 12.sp)
-                                    isDownloading -> Text("$downloadProgress%", color = palette.accentBlue, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                    installed -> {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Text(packManager.getInstalledSizeMb(pack.fileName), color = palette.indiaGreen, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                                            IconButton(onClick = { onDownloadPack(pack) }, modifier = Modifier.size(30.dp)) {
-                                                Icon(Icons.Rounded.Refresh, "Update Pack", tint = palette.accentBlue, modifier = Modifier.size(18.dp))
-                                            }
-                                            IconButton(onClick = { onDeletePack(pack) }, modifier = Modifier.size(30.dp)) {
-                                                Icon(Icons.Rounded.DeleteOutline, "Delete Pack", tint = palette.textMuted, modifier = Modifier.size(18.dp))
-                                            }
-                                        }
-                                    }
-                                    else -> {
-                                        Button(
-                                            onClick = { onDownloadPack(pack) },
-                                            colors = ButtonDefaults.buttonColors(containerColor = palette.accentBlue),
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                            shape = RoundedCornerShape(10.dp)
-                                        ) {
-                                            Icon(Icons.Rounded.Download, null, tint = Color.White, modifier = Modifier.size(16.dp))
-                                            Spacer(Modifier.width(4.dp))
-                                            Text("Get", color = Color.White, fontSize = 12.sp)
-                                        }
-                                    }
-                                }
-                            }
-                            if (isDownloading) {
-                                Spacer(Modifier.height(6.dp))
-                                LinearProgressIndicator(
-                                    progress = { downloadProgress / 100f },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    color = palette.accentBlue
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Theme & Adaptive Glass Engine
-        item {
-            AdaptiveGlassSurface(palette = palette, shape = RoundedCornerShape(22.dp)) {
+            AdaptiveGlassSurface(palette = palette, shape = RoundedCornerShape(22.dp), solid = true) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -2142,9 +2566,9 @@ private fun BharatSettingsScreen(
             }
         }
 
-        // Driving & Voice Defaults
+        // 5. Driving & Voice Defaults
         item {
-            AdaptiveGlassSurface(palette = palette, shape = RoundedCornerShape(22.dp)) {
+            AdaptiveGlassSurface(palette = palette, shape = RoundedCornerShape(22.dp), solid = true) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("Indian Driving Preferences", color = palette.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2171,7 +2595,7 @@ private fun BharatSettingsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Avoid Toll Plazas", color = palette.textPrimary, fontWeight = FontWeight.Medium)
-                            Text("Prefer toll-free state and district highways", color = palette.textMuted, fontSize = 12.sp)
+                            Text("Applied on Valhalla; OSRM demo fallback ignores tolls", color = palette.textMuted, fontSize = 11.sp)
                         }
                         Switch(checked = avoidTolls, onCheckedChange = onAvoidTollsChange, colors = bharatSwitchColors(palette))
                     }
@@ -2191,13 +2615,65 @@ private fun BharatSettingsScreen(
             }
         }
 
-        // Clean Credits Footer
+        // 6. Support me (Moved cleanly to the bottom)
         item {
-            AdaptiveGlassSurface(palette = palette, shape = RoundedCornerShape(20.dp)) {
+            AdaptiveGlassSurface(palette = palette, shape = RoundedCornerShape(22.dp), solid = true) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Favorite, null, tint = Color(0xFFEF4444), modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Column {
+                            Text(SupportUpiHelper.DISPLAY_NAME, color = palette.textPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            Text("100% Free & Ad-Free \u2022 Voluntary UPI Support", color = palette.textMuted, fontSize = 12.sp)
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(null to "Any", "29" to "\u20B929", "50" to "\u20B950", "100" to "\u20B9100").forEach { (amt, label) ->
+                            val picked = selectedDonationAmt == amt
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (picked) palette.accentBlue else palette.chipFill)
+                                    .clickable { selectedDonationAmt = amt }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(label, color = if (picked) Color.White else palette.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { onPayUpi(selectedDonationAmt) },
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.accentBlue),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f)
+                        ) { Text("Pay via UPI App", color = Color.White, fontWeight = FontWeight.SemiBold) }
+                        OutlinedButton(
+                            onClick = onCopyUpi,
+                            border = BorderStroke(1.dp, palette.textMuted.copy(alpha = 0.35f)),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Icon(Icons.Rounded.ContentCopy, null, tint = palette.textPrimary, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Copy ID", color = palette.textPrimary, fontSize = 12.sp)
+                        }
+                    }
+                    Text("UPI ID: ${SupportUpiHelper.UPI_ID}", color = palette.textMuted, fontSize = 11.sp)
+                }
+            }
+        }
+
+        // 7. Credits Footer
+        item {
+            AdaptiveGlassSurface(palette = palette, shape = RoundedCornerShape(20.dp), solid = true) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text("KK ATS \u2022 Advanced Tough Systems", color = palette.textPrimary, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "Crafted by Kiran Kishore in Tamil Nadu, India. Map data \u00A9 OpenStreetMap contributors. 100% offline-first, zero ads, zero tracking.",
+                        "Crafted by Kiran Kishore in Tamil Nadu, India. Map data \u00A9 OpenStreetMap contributors. Offline-first, zero ads, zero tracking.",
                         color = palette.textMuted,
                         fontSize = 12.sp
                     )
