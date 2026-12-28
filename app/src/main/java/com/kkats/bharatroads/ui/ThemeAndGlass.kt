@@ -25,8 +25,8 @@ import androidx.compose.ui.unit.dp
 
 enum class SurfaceMode(val label: String) {
     AUTO("Auto (Recommended)"),
-    TRANSLUCENT("Clean Translucent (Max Speed)"),
-    LIQUID_GLASS("Liquid Glass (Android 12+)")
+    TRANSLUCENT("Clean Solid-Frosted (Max Speed)"),
+    LIQUID_GLASS("Adaptive Glass (Android 12+)")
 }
 
 enum class DeviceTier(val label: String) {
@@ -69,20 +69,22 @@ data class BharatPalette(
     val accentGlow: Color,
     val saffron: Color,
     val indiaGreen: Color,
+    val warnAmber: Color,
+    val dangerRed: Color,
     val chipFill: Color
 )
 
 fun bharatPalette(isDark: Boolean, glassActive: Boolean): BharatPalette {
     return if (isDark) {
-        val alphaTop = if (glassActive) 0.78f else 0.90f
-        val alphaBot = if (glassActive) 0.70f else 0.86f
+        val alphaTop = if (glassActive) 0.88f else 0.96f
+        val alphaBot = if (glassActive) 0.82f else 0.94f
         BharatPalette(
             isDark = true,
             bgBase = Color(0xFF070C1A),
             panelTop = Color(0xFF14203B).copy(alpha = alphaTop),
             panelBottom = Color(0xFF0B1326).copy(alpha = alphaBot),
             panelSolid = Color(0xFF0E172D),
-            borderTop = Color(0xFFFFFFFF).copy(alpha = if (glassActive) 0.30f else 0.22f),
+            borderTop = Color(0xFFFFFFFF).copy(alpha = if (glassActive) 0.28f else 0.20f),
             borderBottom = Color(0xFF60A5FA).copy(alpha = 0.16f),
             textPrimary = Color(0xFFF6F8FF),
             textSecondary = Color(0xFFD2DEF5),
@@ -91,16 +93,18 @@ fun bharatPalette(isDark: Boolean, glassActive: Boolean): BharatPalette {
             accentGlow = Color(0xFF60A5FA),
             saffron = Color(0xFFFF9933),
             indiaGreen = Color(0xFF34D399),
+            warnAmber = Color(0xFFFBBF24),
+            dangerRed = Color(0xFFF87171),
             chipFill = Color(0xFFFFFFFF).copy(alpha = 0.08f)
         )
     } else {
-        val alphaTop = if (glassActive) 0.93f else 0.97f
-        val alphaBot = if (glassActive) 0.89f else 0.95f
+        val alphaTop = if (glassActive) 0.96f else 0.99f
+        val alphaBot = if (glassActive) 0.93f else 0.98f
         BharatPalette(
             isDark = false,
             bgBase = Color(0xFFEEF3FA),
             panelTop = Color(0xFFFFFFFF).copy(alpha = alphaTop),
-            panelBottom = Color(0xFFF4F8FE).copy(alpha = alphaBot),
+            panelBottom = Color(0xFFF5F8FE).copy(alpha = alphaBot),
             panelSolid = Color(0xFFFFFFFF),
             borderTop = Color(0xFFFFFFFF).copy(alpha = 0.98f),
             borderBottom = Color(0xFF1E3A8A).copy(alpha = 0.16f),
@@ -111,6 +115,8 @@ fun bharatPalette(isDark: Boolean, glassActive: Boolean): BharatPalette {
             accentGlow = Color(0xFF2563EB),
             saffron = Color(0xFFEA580C),
             indiaGreen = Color(0xFF059669),
+            warnAmber = Color(0xFFD97706),
+            dangerRed = Color(0xFFDC2626),
             chipFill = Color(0xFF0F172A).copy(alpha = 0.06f)
         )
     }
@@ -138,17 +144,22 @@ fun AdaptiveGlassSurface(
     modifier: Modifier = Modifier,
     shape: Shape = RoundedCornerShape(24.dp),
     elevation: Dp = 8.dp,
+    solid: Boolean = false,
     content: @Composable BoxScope.() -> Unit
 ) {
-    val bgBrush = Brush.verticalGradient(listOf(palette.panelTop, palette.panelBottom))
+    val bgBrush = if (solid) {
+        Brush.verticalGradient(listOf(palette.panelSolid, palette.panelSolid))
+    } else {
+        Brush.verticalGradient(listOf(palette.panelTop, palette.panelBottom))
+    }
     val rimBrush = Brush.verticalGradient(listOf(palette.borderTop, palette.borderBottom))
     Box(
         modifier = modifier
             .shadow(
                 elevation = elevation,
                 shape = shape,
-                ambientColor = if (palette.isDark) Color.Black.copy(alpha = 0.55f) else Color(0xFF1E293B).copy(alpha = 0.16f),
-                spotColor = if (palette.isDark) Color.Black.copy(alpha = 0.65f) else Color(0xFF1E293B).copy(alpha = 0.20f)
+                ambientColor = if (palette.isDark) Color.Black.copy(alpha = 0.50f) else Color(0xFF1E293B).copy(alpha = 0.14f),
+                spotColor = if (palette.isDark) Color.Black.copy(alpha = 0.60f) else Color(0xFF1E293B).copy(alpha = 0.18f)
             )
             .clip(shape)
             .background(bgBrush)

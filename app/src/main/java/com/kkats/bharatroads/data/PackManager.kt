@@ -25,14 +25,17 @@ data class MapPackInfo(
 
 class PackManager(private val context: Context) {
 
+    @Volatile
+    var lastBundleNotice: String = ""
+
     val packsDir: File
         get() = File(context.getExternalFilesDir(null) ?: context.filesDir, "packs").apply { mkdirs() }
 
     val catalog = listOf(
         MapPackInfo(
             id = "tn",
-            title = "Tamil Nadu (Complete Offline Bundle)",
-            regionNote = "Offline vector map, full villages/dams/POIs search, and road-snapped offline routing",
+            title = "Tamil Nadu Offline Bundle",
+            regionNote = "Vector map (.pmtiles), villages/dams/POIs (.db), and Valhalla routing graph (.tar)",
             fileName = "tamil-nadu.pmtiles",
             downloadUrl = "https://github.com/kirankishore208-alt/Bharat-Roads/releases/download/packs-tn-v2/tamil-nadu.pmtiles",
             isAvailableNow = true,
@@ -45,7 +48,7 @@ class PackManager(private val context: Context) {
         MapPackInfo(
             id = "ka",
             title = "Karnataka",
-            regionNote = "Bengaluru, Mysuru, Mangaluru & NH 48/44 corridors \u2014 Coming next",
+            regionNote = "Bengaluru, Mysuru, Mangaluru & NH 48/44 corridors \u2014 Planned",
             fileName = "karnataka.pmtiles",
             downloadUrl = "",
             isAvailableNow = false
@@ -53,7 +56,7 @@ class PackManager(private val context: Context) {
         MapPackInfo(
             id = "kl",
             title = "Kerala",
-            regionNote = "Kochi, Thiruvananthapuram, Kozhikode & Western Ghats \u2014 Coming next",
+            regionNote = "Kochi, Thiruvananthapuram, Kozhikode & Western Ghats \u2014 Planned",
             fileName = "kerala.pmtiles",
             downloadUrl = "",
             isAvailableNow = false
@@ -61,7 +64,7 @@ class PackManager(private val context: Context) {
         MapPackInfo(
             id = "all_in",
             title = "All-India Highway Zones",
-            regionNote = "North, West, East & Central state packs \u2014 Expanding state-by-state",
+            regionNote = "State-by-state expansion across India \u2014 Planned",
             fileName = "india-zones.pmtiles",
             downloadUrl = "",
             isAvailableNow = false
@@ -83,6 +86,12 @@ class PackManager(private val context: Context) {
     fun isFullOfflineRoutingReady(): Boolean {
         val f = getLocalPackFile("tamil-nadu-valhalla.tar")
         return f.exists() && f.length() > 1024L * 100L
+    }
+
+    fun fileSizeMb(fileName: String): String {
+        val f = getLocalPackFile(fileName)
+        if (!f.exists() || f.length() <= 0L) return ""
+        return String.format("%.1f MB", f.length() / (1024.0 * 1024.0))
     }
 
     fun getInstalledSizeMb(fileName: String): String {
@@ -127,21 +136,23 @@ class PackManager(private val context: Context) {
         onProgress: (Int) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         try {
+            lastBundleNotice = ""
             PackDownloadService.reportProgress(context, pack.title, "Downloading offline vector map", 2)
             onProgress(2)
 
-            // 1. Download primary vector map (.pmtiles) - 0% to 55%
             val mapTarget = getLocalPackFile(pack.fileName)
+            var usedFallback = false
             val mapResult = downloadSingleFile(pack.downloadUrl, mapTarget) { p ->
                 val scaled = (p * 0.55).toInt().coerceIn(2, 55)
                 onProgress(scaled)
-                PackDownloadService.reportProgress(context, pack.title, "Vector Map", scaled)
+                PackDownloadService.reportProgress(context, pack.title, "Vector Map (v2)", scaled)
             }
             if (mapResult.isFailure && !pack.fallbackMapUrl.isNullOrBlank()) {
+                usedFallback = true
                 val fb = downloadSingleFile(pack.fallbackMapUrl, mapTarget) { p ->
                     val scaled = (p * 0.80).toInt().coerceIn(2, 80)
                     onProgress(scaled)
-                    PackDownloadService.reportProgress(context, pack.title, "Vector Map (v1)", scaled)
+                    PackDownloadService.reportProgress(context, pack.title, "Vector Map (v1 fallback)", scaled)
                 }
                 if (fb.isFailure) {
                     PackDownloadService.cancel(context)
@@ -152,28 +163,40 @@ class PackManager(private val context: Context) {
                 return@withContext mapResult
             }
 
-            // 2. Download full local POI database (.db) - 55% to 72%
+            var dbOk = false
+            var tarOk = false
+            val missingParts = mutableListOf<String>()
+
             if (!pack.placesDbFileName.isNullOrBlank() && !pack.placesDbUrl.isNullOrBlank()) {
-                PackDownloadService.reportProgress(context, pack.title, "Downloading villages, dams & POIs", 58)
-                downloadSingleFile(pack.placesDbUrl, getLocalPackFile(pack.placesDbFileName)) { p ->
+                PackDownloadService.reportProgress(context, pack.title, "Checking places & dams DB", 58)
+                val dbRes = downloadSingleFile(pack.placesDbUrl, getLocalPackFile(pack.placesDbFileName)) { p ->
                     val scaled = 55 + (p * 0.17).toInt()
                     onProgress(scaled.coerceIn(55, 72))
-                    PackDownloadService.reportProgress(context, pack.title, "Places & POIs Index", scaled)
+                    PackDownloadService.reportProgress(context, pack.title, "Places & POIs DB", scaled)
                 }
+                dbOk = dbRes.isSuccess
+                if (!dbOk) missingParts.add("Places DB")
             }
 
-            // 3. Download offline Valhalla road routing graph (.tar) - 72% to 100%
             if (!pack.routingTarFileName.isNullOrBlank() && !pack.routingTarUrl.isNullOrBlank()) {
-                PackDownloadService.reportProgress(context, pack.title, "Downloading offline road routing graph", 74)
-                downloadSingleFile(pack.routingTarUrl, getLocalPackFile(pack.routingTarFileName)) { p ->
+                PackDownloadService.reportProgress(context, pack.title, "Checking offline routing graph", 74)
+                val tarRes = downloadSingleFile(pack.routingTarUrl, getLocalPackFile(pack.routingTarFileName)) { p ->
                     val scaled = 72 + (p * 0.28).toInt()
                     onProgress(scaled.coerceIn(72, 99))
                     PackDownloadService.reportProgress(context, pack.title, "Offline Road Graph", scaled)
                 }
+                tarOk = tarRes.isSuccess
+                if (!tarOk) missingParts.add("Routing Graph")
             }
 
             onProgress(100)
-            PackDownloadService.reportComplete(context, "${pack.title} Ready", "100% offline map and local search installed.")
+            lastBundleNotice = when {
+                !usedFallback && dbOk && tarOk -> "Full 3-in-1 Tamil Nadu offline bundle installed."
+                usedFallback || missingParts.isNotEmpty() ->
+                    "Vector map installed. Missing on GitHub (packs-tn-v2): ${missingParts.joinToString(", ")}. Run 'Build Tamil Nadu Offline Map Pack' workflow to enable them."
+                else -> "${pack.title} installed."
+            }
+            PackDownloadService.reportComplete(context, "${pack.title} Done", lastBundleNotice)
             Result.success(mapTarget)
         } catch (e: Exception) {
             PackDownloadService.cancel(context)
@@ -196,7 +219,7 @@ class PackManager(private val context: Context) {
                     instanceFollowRedirects = false
                     connectTimeout = 20000
                     readTimeout = 35000
-                    setRequestProperty("User-Agent", "BharatRoads-Android/0.2.0")
+                    setRequestProperty("User-Agent", "BharatRoads-Android/0.3.0")
                 }
                 val code = conn.responseCode
                 if (code in 300..399 && redirects < 6) {
@@ -213,7 +236,7 @@ class PackManager(private val context: Context) {
             if (conn.responseCode !in 200..299) {
                 val code = conn.responseCode
                 conn.disconnect()
-                throw IllegalStateException("File unavailable (HTTP $code)")
+                throw IllegalStateException("HTTP $code")
             }
 
             val total = conn.contentLengthLong
@@ -240,9 +263,7 @@ class PackManager(private val context: Context) {
             conn.disconnect()
 
             if (targetFile.exists()) targetFile.delete()
-            if (!tempFile.renameTo(targetFile)) {
-                throw IllegalStateException("Could not save ${targetFile.name}")
-            }
+            if (!tempFile.renameTo(targetFile)) throw IllegalStateException("Could not save ${targetFile.name}")
             onProgress(100)
             Result.success(targetFile)
         } catch (e: Exception) {
